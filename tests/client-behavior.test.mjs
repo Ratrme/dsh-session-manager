@@ -1,0 +1,411 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import vm from 'node:vm'
+
+const source = readFileSync(new URL('../src/client/index.js', import.meta.url), 'utf8')
+const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+
+class FakeElement {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase()
+    this.attrs = {}
+    this.children = []
+    this.parentNode = null
+    this.listeners = {}
+    this.innerHTML = ''
+    this.title = ''
+  }
+
+  getAttribute(name) { return Object.hasOwn(this.attrs, name) ? this.attrs[name] : null }
+  setAttribute(name, value) { this.attrs[name] = String(value) }
+  hasAttribute(name) { return Object.hasOwn(this.attrs, name) }
+  appendChild(child) { return this.insertBefore(child, null) }
+  get nextSibling() {
+    if (this.parentNode === null) return null
+    const index = this.parentNode.children.indexOf(this)
+    return index === -1 ? null : (this.parentNode.children[index + 1] ?? null)
+  }
+
+  insertBefore(child, reference) {
+    if (child.parentNode) child.parentNode.removeChild(child)
+    const index = reference === null ? this.children.length : this.children.indexOf(reference)
+    this.children.splice(index, 0, child)
+    child.parentNode = this
+    return child
+  }
+
+  removeChild(child) {
+    const index = this.children.indexOf(child)
+    if (index !== -1) this.children.splice(index, 1)
+    child.parentNode = null
+    return child
+  }
+
+  addEventListener(type, listener) { this.listeners[type] = listener }
+
+  descendants() {
+    return this.children.flatMap(child => [child, ...child.descendants()])
+  }
+
+  matches(selector) {
+    if (selector === 'button') return this.tagName === 'BUTTON'
+    const attr = /^\[([^=\]]+)(?:="([^"]*)")?\]$/.exec(selector)
+    if (attr === null) throw new Error(`unsupported test selector: ${selector}`)
+    return attr[2] === undefined ? this.hasAttribute(attr[1]) : this.getAttribute(attr[1]) === attr[2]
+  }
+
+  querySelectorAll(selector) { return this.descendants().filter(node => node.matches(selector)) }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null }
+}
+
+function createRuntime(options = {}) {
+  const dispatched = []
+  const listeners = new Map()
+  const window = {
+    dispatchEvent(event) {
+      dispatched.push(event)
+      for (const listener of listeners.get(event.type) ?? []) listener(event)
+      return true
+    },
+    addEventListener(type, listener) {
+      listeners.set(type, [...(listeners.get(type) ?? []), listener])
+    },
+    removeEventListener(type, listener) {
+      listeners.set(type, (listeners.get(type) ?? []).filter(item => item !== listener))
+    },
+  }
+  const document = {
+    getElementById() { return options.existingStyle ?? null },
+    createElement(tag) { return new FakeElement(tag) },
+    querySelectorAll() { return [] },
+    head: { appendChild() {} },
+  }
+  const primitives = {
+    Modal: 'Modal',
+    Button: 'Button',
+  }
+  const React = {
+    createElement(type, props, ...children) { return { type, props: props || {}, children } },
+  }
+  class CustomEvent {
+    constructor(type, init) { this.type = type; this.detail = init?.detail }
+  }
+  const sandbox = {
+    window,
+    document,
+    React,
+    primitives,
+    CustomEvent,
+    module: { exports: {} },
+    exports: {},
+    setTimeout,
+    clearTimeout,
+    console,
+    require(name) {
+      if (name === 'react') return React
+      if (name === '@deepseek-ai/dsh-client-ui-primitives') return primitives
+      throw new Error(`unexpected module: ${name}`)
+    },
+  }
+  sandbox.globalThis = sandbox
+  vm.createContext(sandbox)
+  new vm.Script(source, { filename: '@ratrme/dsh-session-manager/client' }).runInContext(sandbox)
+  return { sandbox, window, document, dispatched }
+}
+
+test('client styles refresh in the existing style element after hot reload', () => {
+  const existingStyle = { id: 'dsh-session-manager-styles', textContent: 'old rules' }
+  const { sandbox } = createRuntime({ existingStyle })
+  assert.equal(existingStyle.textContent, sandbox.STYLE_TEXT)
+  assert.match(existingStyle.textContent, /\.dshsm-rowDelete\{/)
+  assert.match(existingStyle.textContent, /\.dshsm-danger\.dshsm-danger\{/)
+})
+
+function flatten(node, out = []) {
+  if (Array.isArray(node)) {
+    for (const child of node) flatten(child, out)
+  } else if (node && typeof node === 'object') {
+    out.push(node)
+    flatten(node.children, out)
+    // React nodes handed through props (the Modal footer) render as children.
+    if (node.props?.footer) flatten(node.props.footer, out)
+  }
+  return out
+}
+
+function registered(ctx, sandbox) {
+  const entries = []
+  const effects = []
+  sandbox.apply({
+    slots: {
+      inject(name, callback) {
+        const result = callback()
+        return typeof result === 'function' ? result : () => {}
+      },
+      register(options, component) {
+        entries.push({ options, component })
+        return () => {}
+      },
+    },
+    effect(callback, label) {
+      const dispose = callback()
+      effects.push({ label, dispose })
+    },
+    ...ctx,
+  })
+  return { entries, effects }
+}
+
+test('registers the settings page, archived-row delete action, and overlay confirmation', () => {
+  const { sandbox } = createRuntime()
+  const { entries, effects } = registered({}, sandbox)
+  assert.deepEqual(
+    entries.map(({ options }) => [options.name, options.id, options.order]),
+    [
+      ['settings.section', 'session-manager', 16],
+      ['sidebar.workspaces.session.row.action', 'session-manager.delete-archived', 150],
+      ['shell.overlay', 'session-manager.delete-confirm', 60],
+    ],
+  )
+  assert.equal(typeof entries[1].component, 'function')
+  assert.equal(typeof entries[2].component, 'function')
+  assert.deepEqual(effects.map(({ label }) => label), ['dsh-session-manager: archived search delete action'])
+  assert.equal(typeof effects[0].dispose, 'function')
+})
+
+test('workspace row action renders only for archived Sessions and requests the exact Session', () => {
+  const { sandbox, dispatched } = createRuntime()
+  const { entries } = registered({}, sandbox)
+  const Button = entries[1].component
+  const props = {
+    sessionId: 'session-archived',
+    displayTitle: '已归档的会话',
+    useWorkspaces(select) { return select({ archivedSessionIds: ['session-active'] }) },
+  }
+  assert.equal(Button(props), null)
+
+  props.useWorkspaces = select => select({ archivedSessionIds: ['session-archived'] })
+  const button = Button(props)
+  assert.equal(button.type, 'button')
+  assert.equal(button.props.className, 'dshsm-rowDelete')
+  assert.equal(button.props['aria-label'], '删除会话')
+  assert.equal(button.props.title, '删除')
+  assert.equal(flatten(button.children).some(node => node.type === sandbox.TrashIcon), true)
+  assert.equal(flatten(sandbox.TrashIcon()).some(node => node.type === 'svg'), true)
+
+  button.props.onClick()
+  assert.equal(dispatched.length, 1)
+  assert.equal(dispatched[0].type, 'dsh-session-manager:delete-request')
+  assert.equal(dispatched[0].detail.sessionId, 'session-archived')
+  assert.equal(dispatched[0].detail.title, '已归档的会话')
+})
+
+test('search result appends Delete after Unarchive, is idempotent, and uses the row-backed Session id', () => {
+  const { sandbox, document, dispatched } = createRuntime()
+  const row = new FakeElement('div')
+  row.setAttribute('role', 'treeitem')
+  row.setAttribute('aria-description', '已归档')
+  const unarchive = new FakeElement('button')
+  unarchive.setAttribute('aria-label', '取消归档')
+  row.appendChild(unarchive)
+  row.__reactFiber$test = {
+    memoizedProps: { result: { id: 'session-from-search', title: '搜索到的归档会话', archived: true } },
+    return: null,
+  }
+  const activeRow = new FakeElement('div')
+  activeRow.setAttribute('role', 'treeitem')
+  const activeButton = new FakeElement('button')
+  activeRow.appendChild(activeButton)
+  activeRow.__reactInternalInstance$test = {
+    memoizedProps: { result: { id: 'session-active', title: '未归档', archived: false } },
+    return: null,
+  }
+  document.querySelectorAll = selector => selector === '[role="treeitem"]' ? [row, activeRow] : []
+
+  sandbox.decorateArchivedSearchRows()
+  sandbox.decorateArchivedSearchRows()
+
+  assert.equal(row.children.length, 2)
+  assert.equal(row.children[0], unarchive)
+  const button = row.children[1]
+  assert.equal(button.getAttribute('data-dsh-session-manager'), 'search-delete')
+  assert.equal(button.getAttribute('aria-label'), '删除会话')
+  assert.equal(button.title, '删除')
+  assert.match(button.innerHTML, /^<svg /)
+  assert.equal(activeRow.children.length, 1)
+
+  let prevented = false
+  let stopped = false
+  button.listeners.click({
+    preventDefault() { prevented = true },
+    stopPropagation() { stopped = true },
+  })
+  assert.equal(prevented, true)
+  assert.equal(stopped, true)
+  assert.equal(dispatched.length, 1)
+  assert.equal(dispatched[0].type, 'dsh-session-manager:delete-request')
+  assert.equal(dispatched[0].detail.sessionId, 'session-from-search')
+  assert.equal(dispatched[0].detail.title, '搜索到的归档会话')
+})
+
+test('search result is left untouched when its exact Session id cannot be read', () => {
+  const { sandbox, document } = createRuntime()
+  const row = new FakeElement('div')
+  row.setAttribute('role', 'treeitem')
+  row.setAttribute('aria-description', '已归档')
+  row.appendChild(new FakeElement('button'))
+  document.querySelectorAll = selector => selector === '[role="treeitem"]' ? [row] : []
+
+  sandbox.decorateArchivedSearchRows()
+
+  assert.equal(row.children.length, 1)
+})
+
+test('search result removes our delete button when the same row is no longer archived', () => {
+  const { sandbox, document } = createRuntime()
+  const row = new FakeElement('div')
+  row.setAttribute('role', 'treeitem')
+  row.setAttribute('aria-description', '已归档')
+  const unarchive = new FakeElement('button')
+  unarchive.setAttribute('aria-label', '取消归档')
+  row.appendChild(unarchive)
+  row.__reactFiber$test = {
+    memoizedProps: { result: { id: 'session-reused', title: '已取消归档', archived: true } },
+    return: null,
+  }
+  document.querySelectorAll = selector => selector === '[role="treeitem"]' ? [row] : []
+  sandbox.decorateArchivedSearchRows()
+  assert.equal(row.children.length, 2)
+
+  // The Host reuses this row node and flips archived to false.
+  row.__reactFiber$test.memoizedProps.result.archived = false
+  row.removeChild(unarchive)
+  sandbox.decorateArchivedSearchRows()
+  assert.equal(row.querySelector('[data-dsh-session-manager="search-delete"]'), null)
+  assert.equal(row.children.length, 0)
+})
+
+test('settings rows show Delete only for archived sessions', () => {
+  const { sandbox } = createRuntime()
+  let state = {
+    groups: [{
+      workspaceId: 'workspace-1',
+      title: 'deeepseek',
+      path: 'D:\\code\\deeepseek',
+      sessions: [
+        { id: 'session-active', title: '未归档会话', archived: false },
+        { id: 'session-archived', title: '已归档会话', archived: true },
+      ],
+    }],
+    loading: false,
+    error: null,
+    tab: 'active',
+    confirm: undefined,
+    busy: false,
+  }
+  sandbox.React.useState = () => [state, value => {
+    state = typeof value === 'function' ? value(state) : value
+  }]
+  sandbox.React.useEffect = () => {}
+  const labelsOf = node => node.children.flat(Infinity).join('')
+  const buttonLabels = tree => flatten(tree)
+    .filter(node => node.type === 'Button')
+    .map(labelsOf)
+  const rowLabels = tree => flatten(tree)
+    .filter(node => node.type === 'div' && node.props?.className === 'dshsm-rowActions')
+    .map(node => flatten(node).filter(child => child.type === 'Button').map(labelsOf))
+
+  const activeTree = sandbox.SessionManagerSection()
+  assert.deepEqual(rowLabels(activeTree), [['归档']])
+  assert.deepEqual(buttonLabels(activeTree), ['归档'])
+
+  state = { ...state, tab: 'archived' }
+  const archivedTree = sandbox.SessionManagerSection()
+  assert.deepEqual(rowLabels(archivedTree), [['取消归档', '删除']])
+  assert.deepEqual(buttonLabels(archivedTree), ['取消归档', '删除'])
+})
+
+test('overlay confirmation posts the exact Session to delete and closes on success', async () => {
+  const { sandbox, window } = createRuntime()
+  const hooks = []
+  const pendingEffects = []
+  let hookIndex = 0
+  sandbox.React.useState = initial => {
+    const index = hookIndex++
+    if (!(index in hooks)) hooks[index] = initial
+    return [hooks[index], value => {
+      hooks[index] = typeof value === 'function' ? value(hooks[index]) : value
+    }]
+  }
+  sandbox.React.useEffect = effect => { pendingEffects.push(effect) }
+  const render = () => { hookIndex = 0; return sandbox.SessionDeleteConfirmHost() }
+
+  assert.equal(render(), null)
+  const cleanup = pendingEffects.shift()()
+  window.dispatchEvent(new sandbox.CustomEvent('dsh-session-manager:delete-request', {
+    detail: { sessionId: 'session-target', title: '待删除会话' },
+  }))
+  const tree = render()
+  assert.equal(tree.type, 'Modal')
+  assert.equal(tree.props.title, '删除会话')
+  assert.equal(tree.props.description, '确定删除会话“待删除会话”吗？此操作不可恢复。')
+
+  const buttons = flatten(tree).filter(node => node.type === 'Button')
+  assert.deepEqual(buttons.map(node => node.children.flat(Infinity).join('')), ['取消', '删除'])
+
+  let request = null
+  sandbox.fetch = async (url, options) => {
+    request = { url, options }
+    return { ok: true, json: async () => ({ ok: true, data: [] }) }
+  }
+  await buttons[1].props.onClick()
+
+  assert.equal(request.url, '/session-manager/api/delete')
+  assert.equal(request.options.method, 'POST')
+  assert.equal(request.options.headers['content-type'], 'application/json')
+  assert.equal(JSON.parse(request.options.body).sessionId, 'session-target')
+  assert.equal(render(), null)
+  cleanup()
+})
+
+test('overlay confirmation keeps the dialog open and shows an API error', async () => {
+  const { sandbox, window } = createRuntime()
+  const hooks = []
+  let hookIndex = 0
+  sandbox.React.useState = initial => {
+    const index = hookIndex++
+    if (!(index in hooks)) hooks[index] = initial
+    return [hooks[index], value => {
+      hooks[index] = typeof value === 'function' ? value(hooks[index]) : value
+    }]
+  }
+  const effects = []
+  sandbox.React.useEffect = effect => { effects.push(effect) }
+  const render = () => { hookIndex = 0; return sandbox.SessionDeleteConfirmHost() }
+  assert.equal(render(), null)
+  effects[0]()
+  window.dispatchEvent(new sandbox.CustomEvent('dsh-session-manager:delete-request', {
+    detail: { sessionId: 'session-error', title: '失败的会话' },
+  }))
+  sandbox.fetch = async () => ({ ok: true, json: async () => ({ ok: false, error: '拒绝删除' }) })
+
+  const tree = render()
+  const confirm = flatten(tree).find(node => node.type === 'Button'
+    && node.children.flat(Infinity).join('') === '删除')
+  await confirm.props.onClick()
+  const after = render()
+  assert.notEqual(after, null)
+  assert.equal(flatten(after).some(node => node.type === 'p'
+    && node.children.flat(Infinity).join('') === '拒绝删除'), true)
+  assert.equal(flatten(after).some(node => node.type === 'Button'
+    && node.children.flat(Infinity).join('') === '删除'), true)
+})
+
+test('generated client bundle wraps the current source for this package', () => {
+  assert.equal(manifest.name, '@ratrme/dsh-session-manager')
+  assert.equal(bundle.startsWith(`window.__ModuleLoader__.load({ id: ${JSON.stringify(manifest.name)}, factory: (require) => {\n`), true)
+  assert.equal(bundle.includes(source), true)
+  assert.equal(bundle.endsWith('\nreturn module.exports; } });\n'), true)
+})

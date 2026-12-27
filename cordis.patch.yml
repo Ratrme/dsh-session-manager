@@ -1,0 +1,5 @@
+# dsh-session-manager bundle patch: mounts the plugin row so the host Loader
+# activates it and the web client module system serves its browser half.
+- insert:
+    - id: dsh-session-manager
+      name: '@ratrme/dsh-session-manager'

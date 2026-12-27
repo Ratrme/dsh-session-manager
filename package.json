@@ -1,0 +1,67 @@
+{
+  "name": "@ratrme/dsh-session-manager",
+  "version": "1.0.1",
+  "license": "MIT",
+  "description": "Session manager plugin for DeepSeek Harness: group sessions by workspace, archive/unarchive them, and delete archived sessions.",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./core": "./src/core.js",
+    "./client": {
+      "types": "./lib/types/client/index.d.ts",
+      "default": "./lib/client.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "lib",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ratrme/dsh-session-manager.git"
+  },
+  "homepage": "https://github.com/Ratrme/dsh-session-manager#readme",
+  "bugs": {
+    "url": "https://github.com/Ratrme/dsh-session-manager/issues"
+  },
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-home-paths": "*",
+    "@deepseek-ai/dsh-settings": "*",
+    "@deepseek-ai/dsh-workspace": "*",
+    "@deepseek-ai/dsh-storage-domain": "*",
+    "@deepseek-ai/schemastery": "*"
+  },
+  "scripts": {
+    "bundle:client": "node scripts/build-client.mjs",
+    "test": "node tests/client-behavior.test.mjs",
+    "prepublishOnly": "npm run bundle:client"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "plugin"
+  ]
+}
