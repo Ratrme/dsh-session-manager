@@ -664,6 +664,7 @@ test('client injects sessions, hides trashed catalog rows, and refreshes the sid
 
 test('generated client bundle wraps the current source for this package', () => {
   assert.equal(manifest.name, '@ratrme/dsh-session-manager')
+  assert.equal(manifest.engines?.dsh, '>=0.4.0-rc.2')
   assert.equal(bundle.startsWith(`window.__ModuleLoader__.load({ id: ${JSON.stringify(manifest.name)}, factory: (require) => {\n`), true)
   assert.equal(bundle.includes(source), true)
   assert.equal(bundle.endsWith('\nreturn module.exports; } });\n'), true)
