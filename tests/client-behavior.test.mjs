@@ -597,6 +597,71 @@ test('settings page adds the recycle bin tab and mounts the shared trash panel t
   assert.equal(typeof panel.props.onChanged, 'function')
 })
 
+test('client injects sessions, hides trashed catalog rows, and refreshes the sidebar on restore', async () => {
+  const { sandbox } = createRuntime()
+  let refreshes = 0
+  const removed = []
+  let catalogIds = ['session-already-trashed']
+  const sessions = {
+    refresh() { refreshes += 1; return Promise.resolve() },
+    handleSessionRemoved(id) { removed.push(id); catalogIds = catalogIds.filter(item => item !== id) },
+    list: {
+      getSnapshot() { return { ids: catalogIds.slice() } },
+      subscribe() { return () => {} },
+    },
+  }
+  // On plugin load, rows already in the recycle bin are hidden from the sidebar
+  // without re-listing the Host (which would resurrect a live trashed Session).
+  sandbox.fetch = async (url) => {
+    if (url === '/session-manager/api/trash') {
+      return { ok: true, json: async () => ({ ok: true, data: { items: [{ id: 'session-already-trashed' }], retentionDays: 7 } }) }
+    }
+    throw new Error('unexpected ' + url)
+  }
+  const { entries } = registered({ sessions }, sandbox)
+  assert.ok(entries.length > 0)
+  assert.equal(sandbox.inject.includes('sessions'), true)
+  assert.equal(sandbox.inject.includes('slots'), true)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(refreshes, 0, 'plugin load must not refresh a list that could include trashed live Sessions')
+  assert.deepEqual(removed, ['session-already-trashed'])
+
+  await sandbox.refreshSidebarSessions()
+  assert.equal(refreshes, 1)
+  assert.deepEqual(removed, ['session-already-trashed'])
+
+  // A successful restore asks the sessions service to re-list the Host catalog.
+  let state = {
+    loading: false,
+    items: [{ id: 'session-restore', title: '被还原的会话', workspaceTitle: 'deeepseek', workspacePath: 'D:\\code\\deeepseek' }],
+    retentionDays: 7, error: null, actionError: null, busy: false, preview: null, previewError: null,
+  }
+  sandbox.React.useState = () => [state, value => { state = typeof value === 'function' ? value(state) : value }]
+  sandbox.React.useEffect = () => { /* fetch on mount is not needed in this unit test */ }
+  const calls = []
+  removed.length = 0
+  catalogIds = ['session-restore', 'session-other-trashed']
+  sandbox.fetch = async (url, options) => {
+    calls.push({ url, options })
+    if (url === '/session-manager/api/trash/restore') return { ok: true, json: async () => ({ ok: true, data: [] }) }
+    if (url === '/session-manager/api/trash') {
+      return { ok: true, json: async () => ({ ok: true, data: { items: [{ id: 'session-other-trashed' }], retentionDays: 7 } }) }
+    }
+    throw new Error('unexpected ' + url)
+  }
+  let changed = 0
+  const tree = sandbox.TrashPanel({ onChanged() { changed += 1 } })
+  const restore = flatten(tree).find(node => node.type === 'Button' && node.children.flat(Infinity).join('') === '还原')
+  assert.ok(restore)
+  await restore.props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal(calls[0].url, '/session-manager/api/trash/restore')
+  assert.equal(JSON.parse(calls[0].options.body).id, 'session-restore')
+  assert.equal(refreshes, 2, 'restore refreshes the sidebar session catalog')
+  assert.deepEqual(removed, ['session-other-trashed'], 'other trashed Sessions stay hidden after the refresh')
+  assert.equal(changed, 1)
+})
+
 test('generated client bundle wraps the current source for this package', () => {
   assert.equal(manifest.name, '@ratrme/dsh-session-manager')
   assert.equal(bundle.startsWith(`window.__ModuleLoader__.load({ id: ${JSON.stringify(manifest.name)}, factory: (require) => {\n`), true)
