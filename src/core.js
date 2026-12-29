@@ -36,11 +36,25 @@ export function readDomain(home) {
   const json = JSON.parse(readFileSync(file, 'utf8'))
   const global = json?.global ?? {}
   const tables = json?.tables ?? {}
+  const envs = tables.environments ?? {}
+  // Workspace domain v3 moved each workspace's directory into its default
+  // environment resource. Projects that resolve the path from the workspace
+  // record would otherwise lose it; expose the environment directory as
+  // `path` for both v2 and v3 data.
+  const workspaces = {}
+  for (const [id, record] of Object.entries(tables.workspaces ?? {})) {
+    let path = record?.path
+    if (!path && record?.defaultEnvironmentId) {
+      const resource = (envs[record.defaultEnvironmentId]?.resources ?? []).find((r) => r?.kind === 'dir' && typeof r.path === 'string')
+      if (resource) path = resource.path
+    }
+    workspaces[id] = path === undefined ? record : { ...record, path }
+  }
   return {
     initialized: global.initialized === true,
     workspaceIds: global.workspaceIds ?? [],
     archivedSessionIds: global.archivedSessionIds ?? [],
-    workspaces: tables.workspaces ?? {},
+    workspaces,
     file,
   }
 }

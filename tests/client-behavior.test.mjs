@@ -121,6 +121,8 @@ test('client styles refresh in the existing style element after hot reload', () 
   assert.equal(existingStyle.textContent, sandbox.STYLE_TEXT)
   assert.match(existingStyle.textContent, /\.dshsm-rowDelete\{/)
   assert.match(existingStyle.textContent, /\.dshsm-danger\.dshsm-danger\{/)
+  assert.match(existingStyle.textContent, /\.dshsm-trashPanel\{/)
+  assert.match(existingStyle.textContent, /\.dshsm-checkList\{/)
 })
 
 function flatten(node, out = []) {
@@ -167,10 +169,14 @@ test('registers the settings page, archived-row delete action, and overlay confi
       ['settings.section', 'session-manager', 16],
       ['sidebar.workspaces.session.row.action', 'session-manager.delete-archived', 150],
       ['shell.overlay', 'session-manager.delete-confirm', 60],
+      ['sidebar.workspaces.header.action', 'session-manager.trash', 100],
+      ['shell.overlay', 'session-manager.trash-overlay', 61],
     ],
   )
   assert.equal(typeof entries[1].component, 'function')
   assert.equal(typeof entries[2].component, 'function')
+  assert.equal(typeof entries[3].component, 'function')
+  assert.equal(typeof entries[4].component, 'function')
   assert.deepEqual(effects.map(({ label }) => label), ['dsh-session-manager: archived search delete action'])
   assert.equal(typeof effects[0].dispose, 'function')
 })
@@ -191,7 +197,7 @@ test('workspace row action renders only for archived Sessions and requests the e
   assert.equal(button.type, 'button')
   assert.equal(button.props.className, 'dshsm-rowDelete')
   assert.equal(button.props['aria-label'], '删除会话')
-  assert.equal(button.props.title, '删除')
+  assert.equal(button.props.title, '删除（移入回收站）')
   assert.equal(flatten(button.children).some(node => node.type === sandbox.TrashIcon), true)
   assert.equal(flatten(sandbox.TrashIcon()).some(node => node.type === 'svg'), true)
 
@@ -232,7 +238,7 @@ test('search result appends Delete after Unarchive, is idempotent, and uses the 
   const button = row.children[1]
   assert.equal(button.getAttribute('data-dsh-session-manager'), 'search-delete')
   assert.equal(button.getAttribute('aria-label'), '删除会话')
-  assert.equal(button.title, '删除')
+  assert.equal(button.title, '删除（移入回收站）')
   assert.match(button.innerHTML, /^<svg /)
   assert.equal(activeRow.children.length, 1)
 
@@ -349,11 +355,11 @@ test('overlay confirmation posts the exact Session to delete and closes on succe
   }))
   const tree = render()
   assert.equal(tree.type, 'Modal')
-  assert.equal(tree.props.title, '删除会话')
-  assert.equal(tree.props.description, '确定删除会话“待删除会话”吗？此操作不可恢复。')
+  assert.equal(tree.props.title, '移入回收站')
+  assert.equal(tree.props.description, '确定将会话“待删除会话”移入回收站吗？之后可在“回收站”中还原或永久删除。')
 
   const buttons = flatten(tree).filter(node => node.type === 'Button')
-  assert.deepEqual(buttons.map(node => node.children.flat(Infinity).join('')), ['取消', '删除'])
+  assert.deepEqual(buttons.map(node => node.children.flat(Infinity).join('')), ['取消', '移入回收站'])
 
   let request = null
   sandbox.fetch = async (url, options) => {
@@ -393,14 +399,202 @@ test('overlay confirmation keeps the dialog open and shows an API error', async 
 
   const tree = render()
   const confirm = flatten(tree).find(node => node.type === 'Button'
-    && node.children.flat(Infinity).join('') === '删除')
+    && node.children.flat(Infinity).join('') === '移入回收站')
   await confirm.props.onClick()
   const after = render()
   assert.notEqual(after, null)
   assert.equal(flatten(after).some(node => node.type === 'p'
     && node.children.flat(Infinity).join('') === '拒绝删除'), true)
   assert.equal(flatten(after).some(node => node.type === 'Button'
-    && node.children.flat(Infinity).join('') === '删除'), true)
+    && node.children.flat(Infinity).join('') === '移入回收站'), true)
+})
+
+function installHooks(sandbox) {
+  const hooks = []
+  const effects = []
+  let index = 0
+  sandbox.React.useState = initial => {
+    const at = index++
+    if (!(at in hooks)) hooks[at] = typeof initial === 'function' ? initial() : initial
+    return [hooks[at], value => { hooks[at] = typeof value === 'function' ? value(hooks[at]) : value }]
+  }
+  sandbox.React.useEffect = (effect, deps) => { effects.push({ effect, deps }) }
+  return {
+    render(fn) { index = 0; return fn() },
+    effects,
+    hooks,
+  }
+}
+
+test('workspace header trash icon is registered in the header action slot and opens the recycle bin', () => {
+  const { sandbox, dispatched } = createRuntime()
+  const { entries } = registered({}, sandbox)
+  const entry = entries.find(({ options }) => options.name === 'sidebar.workspaces.header.action')
+  assert.ok(entry)
+  assert.equal(entry.options.id, 'session-manager.trash')
+  const button = entry.component()
+  assert.equal(button.type, 'button')
+  assert.equal(button.props['aria-label'], '回收站')
+  assert.equal(button.props.title, '回收站')
+  assert.equal(flatten(button).some(node => node.type === sandbox.TrashIcon), true)
+  assert.equal(flatten(sandbox.TrashIcon({ size: 16 })).some(node => node.type === 'svg'), true)
+  button.props.onClick()
+  assert.equal(dispatched.length, 1)
+  assert.equal(dispatched[0].type, 'dsh-session-manager:open-trash')
+})
+
+test('sidebar recycle-bin overlay opens on the event and embeds the shared trash panel', () => {
+  const { sandbox, window } = createRuntime()
+  const hooks = installHooks(sandbox)
+  const render = () => hooks.render(() => sandbox.TrashOverlayHost())
+  assert.equal(render(), null)
+  const cleanup = hooks.effects.shift().effect()
+  window.dispatchEvent(new sandbox.CustomEvent('dsh-session-manager:open-trash'))
+  const tree = render()
+  assert.equal(tree.type, 'Modal')
+  assert.equal(tree.props.title, '回收站')
+  const panel = flatten(tree).find(node => node.type === sandbox.TrashPanel)
+  assert.ok(panel)
+  assert.equal(panel.props.inOverlay, true)
+  cleanup()
+})
+
+test('recycle bin panel renders retention choices, entries, and restore/permanent-delete actions', () => {
+  const { sandbox } = createRuntime()
+  let state = {
+    loading: false,
+    items: [{
+      id: 'session-trashed', sessionId: 'session-trashed', title: '已删除的会话',
+      workspaceTitle: 'deeepseek', workspacePath: 'D:\\code\\deeepseek',
+      deletedAt: '2026-12-29T01:02:03.000Z', sizeBytes: 2048, archived: true,
+    }],
+    retentionDays: 7,
+    error: null, actionError: null, busy: false, preview: null, previewError: null,
+  }
+  sandbox.React.useState = () => [state, value => { state = typeof value === 'function' ? value(state) : value }]
+  sandbox.React.useEffect = () => {}
+  const tree = sandbox.TrashPanel({ onChanged() {} })
+  const all = flatten(tree)
+  const labels = all.filter(node => node.type === 'Button').map(node => node.children.flat(Infinity).join(''))
+  assert.ok(labels.includes('还原'))
+  assert.ok(labels.includes('永久删除'))
+  assert.ok(labels.includes('清空回收站'))
+  assert.equal(all.some(node => String(node.props?.className || '').includes('dshsm-trashRow')), true)
+  assert.equal(all.some(node => node.type === 'span' && node.children.flat(Infinity).join('') === '已删除的会话'), true)
+  const select = all.find(node => node.type === 'select')
+  assert.equal(select.props.value, '7')
+  assert.equal(select.props['aria-label'], '自动清理保留期限')
+  const options = all.filter(node => node.type === 'option')
+  assert.deepEqual(options.map(node => node.props.value), ['3', '7', '30', '0'])
+  assert.equal(options[3].children.flat(Infinity).join(''), '永久保留')
+})
+
+test('changing the retention select posts the new value and notifies the parent', async () => {
+  const { sandbox } = createRuntime()
+  let state = {
+    loading: false, items: [{ id: 'session-trashed', title: '已删除', workspaceTitle: 'w', workspacePath: 'C:\\w' }],
+    retentionDays: 7, error: null, actionError: null, busy: false, preview: null, previewError: null,
+  }
+  sandbox.React.useState = () => [state, value => { state = typeof value === 'function' ? value(state) : value }]
+  sandbox.React.useEffect = () => {}
+  let request = null
+  sandbox.fetch = async (url, options) => {
+    request = { url, options }
+    return { ok: true, json: async () => ({ ok: true, data: { items: [], retentionDays: 30 } }) }
+  }
+  let changed = 0
+  const tree = sandbox.TrashPanel({ onChanged() { changed += 1 } })
+  const select = flatten(tree).find(node => node.type === 'select')
+  await select.props.onChange({ target: { value: '30' } })
+  assert.equal(request.url, '/session-manager/api/trash/settings')
+  assert.equal(request.options.method, 'POST')
+  assert.equal(JSON.parse(request.options.body).retentionDays, 30)
+  assert.equal(changed, 1)
+  assert.equal(state.retentionDays, 30)
+})
+
+test('permanent-delete confirmation prechecks tracked files, leaves legacy candidates opt-in, and returns selections', async () => {
+  const { sandbox } = createRuntime()
+  const hooks = installHooks(sandbox)
+  const preview = [{
+    id: 'session-target', title: '样本会话',
+    workspaceFiles: [
+      { path: 'out/created.txt', size: 5, source: 'journal', selected: true, locked: false, note: '本会话新建，之后未被修改' },
+      { path: 'legacy/old.md', size: 9, source: 'log', selected: false, locked: false, note: '由会话日志推断，请勾选确认' },
+      { path: 'keep.txt', size: 7, source: 'journal', selected: false, locked: true, note: '之后被修改，已保留' },
+    ],
+  }]
+  let selections = null
+  const render = () => hooks.render(() => sandbox.PurgePreviewDialog({
+    preview, busy: false, error: null,
+    onCancel() {},
+    onConfirm(value) { selections = value; return Promise.resolve() },
+  }))
+  let all = flatten(render())
+  const modal = all.find(node => node.type === 'Modal')
+  assert.equal(modal.props.title, '永久删除会话')
+  assert.equal(modal.props.description, '确定永久删除会话“样本会话”吗？此操作不可恢复。')
+  let inputs = all.filter(node => node.type === 'input')
+  assert.equal(inputs.length, 3)
+  assert.equal(inputs[0].props.checked, true)
+  assert.equal(inputs[0].props.disabled, false)
+  assert.equal(inputs[1].props.checked, false)
+  assert.equal(inputs[1].props.disabled, false)
+  assert.equal(inputs[2].props.checked, false)
+  assert.equal(inputs[2].props.disabled, true, 'later-modified files cannot be selected')
+  let confirm = all.find(node => node.type === 'Button' && node.children.flat(Infinity).join('') === '永久删除')
+  await confirm.props.onClick()
+  assert.deepEqual(JSON.parse(JSON.stringify(selections)), [{ id: 'session-target', files: ['out/created.txt'] }])
+
+  // Legacy log candidates need an explicit tick before they are submitted.
+  inputs[1].props.onChange({ target: { checked: true } })
+  all = flatten(render())
+  confirm = all.find(node => node.type === 'Button' && node.children.flat(Infinity).join('') === '永久删除')
+  await confirm.props.onClick()
+  assert.deepEqual(JSON.parse(JSON.stringify(selections[0].files)).sort(), ['legacy/old.md', 'out/created.txt'])
+})
+
+test('clear-trash confirmation lists multiple sessions and submits every entry', async () => {
+  const { sandbox } = createRuntime()
+  const hooks = installHooks(sandbox)
+  const preview = [
+    { id: 'session-a', title: '会话 A', workspaceFiles: [{ path: 'a.txt', size: 1, source: 'journal', selected: true, locked: false }] },
+    { id: 'session-b', title: '会话 B', workspaceFiles: [{ path: 'b.md', size: 2, source: 'log', selected: false, locked: false }] },
+  ]
+  let selections = null
+  const render = () => hooks.render(() => sandbox.PurgePreviewDialog({
+    preview, busy: false, error: null, onCancel() {},
+    onConfirm(value) { selections = value; return Promise.resolve() },
+  }))
+  const all = flatten(render())
+  const modal = all.find(node => node.type === 'Modal')
+  assert.equal(modal.props.title, '清空回收站')
+  assert.equal(modal.props.description, '确定永久清空回收站中的 2 个会话吗？此操作不可恢复。')
+  const buttons = all.filter(node => node.type === 'Button').map(node => node.children.flat(Infinity).join(''))
+  assert.equal(buttons.includes('清空回收站'), true)
+  const confirm = all.find(node => node.type === 'Button' && node.children.flat(Infinity).join('') === '清空回收站')
+  await confirm.props.onClick()
+  assert.deepEqual(JSON.parse(JSON.stringify(selections)), [
+    { id: 'session-a', files: ['a.txt'] },
+    { id: 'session-b', files: [] },
+  ])
+})
+
+test('settings page adds the recycle bin tab and mounts the shared trash panel there', () => {
+  const { sandbox } = createRuntime()
+  let state = {
+    groups: [], loading: false, error: null, tab: 'trash', confirm: undefined, busy: false,
+  }
+  sandbox.React.useState = () => [state, value => { state = typeof value === 'function' ? value(state) : value }]
+  sandbox.React.useEffect = () => {}
+  const tree = sandbox.SessionManagerSection()
+  const all = flatten(tree)
+  const tabs = all.filter(node => node.type === 'button' && node.props?.role === 'tab')
+    .map(node => node.children.flat(Infinity).join(''))
+  assert.deepEqual(tabs, ['未归档', '归档', '回收站'])
+  const panel = all.find(node => node.type === sandbox.TrashPanel)
+  assert.ok(panel)
+  assert.equal(typeof panel.props.onChanged, 'function')
 })
 
 test('generated client bundle wraps the current source for this package', () => {
