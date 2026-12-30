@@ -447,6 +447,34 @@ test('a time-window file changed after the Session stopped is shown locked', (t)
   assert.match(entry.note, /会话结束后被修改/)
 })
 
+test('files written later by background processes inside a session-created directory are attributed', async (t) => {
+  const { home, workspace } = tempHome(t)
+  seedSession(home, workspace, {
+    title: '后台目录写入',
+    events: [
+      { type: 'tool/call', time: Date.now() - 1000, data: { callId: 'bash-bg', name: 'ops_bash' } },
+      { type: 'tool/result', time: Date.now() + 500, data: { message: { toolCallId: 'bash-bg', content: [] } } },
+      { type: 'turn/end', time: Date.now() + 30000, data: { turn: 1, reason: { kind: 'completed' } } },
+    ],
+  })
+  const dir = join(workspace, 'generated', 'profile')
+  mkdirSync(dir, { recursive: true })
+  if (!(lstatSync(dir).birthtimeMs > 0)) { t.skip('filesystem does not report birth time'); return }
+  // The directory is born inside the tool window; the file arrives after the
+  // window's tolerance (as a browser or script continuing in the background)
+  // but while the Session is still active.
+  await new Promise((resolveDelay) => setTimeout(resolveDelay, 3200))
+  writeFile(join(dir, 'late.cache'), 'written by a background process')
+  moveSessionToTrash(home, { sessionId: SESSION, title: '后台目录写入', cwd: workspace, workspacePath: workspace })
+
+  const entry = previewTrash(home, [SESSION])[0].workspaceFiles.find((f) => f.path === 'generated/profile/late.cache')
+  assert.ok(entry, 'directory-owned output is listed')
+  assert.equal(entry.source, 'scan')
+  assert.equal(entry.selected, false)
+  assert.equal(entry.locked, false)
+  assert.match(entry.note, /新建目录|时间窗/)
+})
+
 test('purge deletes chosen time-window files, prunes their directories, and keeps unselected ones', (t) => {
   const { home, workspace } = tempHome(t)
   seedSession(home, workspace, {

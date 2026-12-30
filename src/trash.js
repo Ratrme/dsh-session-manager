@@ -343,8 +343,10 @@ export function computeWorkspaceCandidates(home, meta) {
     const intervals = collectToolActivityIntervals(events)
     if (intervals.length > 0) {
       const skip = new Set([...seen, ...otherSessionCreatedKeys(home, meta.sessionId)])
-      const lastActivity = Math.max(...intervals.map((interval) => interval.end)) + 2000
-      for (const found of scanWorkspaceProduced(root, intervals, { skip }).files) {
+      const eventTimes = events.map((event) => event && typeof event.time === 'number' ? event.time : null).filter((time) => time !== null)
+      const lastEvent = Math.max(...intervals.map((interval) => interval.end), ...eventTimes)
+      const lastActivity = lastEvent + 2000
+      for (const found of scanWorkspaceProduced(root, intervals, { skip, activityEnd: lastEvent }).files) {
         const key = absKey(found.absPath)
         if (seen.has(key)) continue
         const rel = workspaceRelativePath(root, found.absPath)
@@ -353,14 +355,16 @@ export function computeWorkspaceCandidates(home, meta) {
         // A later writer may have reused or changed the file after this
         // Session stopped. Such a file is shown for reference but locked, just
         // like a journal file whose bytes changed after the recorded turn.
-        const changedLater = found.via === 'birth' && found.mtimeMs > lastActivity
+        const changedLater = found.via !== 'mtime' && found.mtimeMs > lastActivity
         candidates.push({
           path: rel, absPath: found.absPath, size: found.size, source: 'scan', selected: false, locked: changedLater,
           note: changedLater
             ? '会话结束后被修改，已保留'
-            : found.via === 'birth'
-              ? '会话执行工具期间新建（按时间窗推断），请核对后勾选'
-              : '会话执行工具期间出现（无法读取创建时间，按修改时间推断），请核对后勾选',
+            : found.via === 'directory'
+              ? '位于会话新建目录内（按会话时间窗推断），请核对后勾选'
+              : found.via === 'birth'
+                ? '会话执行工具期间新建（按时间窗推断），请核对后勾选'
+                : '会话执行工具期间出现（无法读取创建时间，按修改时间推断），请核对后勾选',
         })
       }
     }

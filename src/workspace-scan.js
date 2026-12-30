@@ -58,23 +58,35 @@ function timeInMerged(merged, time) {
 }
 
 /**
- * Walk `root` and report regular files whose creation time falls within one of
- * the tool-activity windows. Symlinks are never followed, `.git` is skipped,
- * and the walk is bounded so a huge unrelated tree cannot stall a delete
- * dialog. When creation time is unavailable the modification time is used and
- * the row is marked `via: 'mtime'` so callers can describe it as less certain.
+ * Walk `root` and report regular files that belong to the Session. Two rules
+ * are used:
+ *   - the file itself was created inside one of the tool-activity windows;
+ *   - the file was created inside a directory the Session created during such
+ *     a window, before the Session's last recorded activity. Programs the
+ *     Session launched in the background keep writing into their own
+ *     directories between tool calls (browser profiles and caches are the
+ *     usual case); their files are born outside every individual call window
+ *     yet clearly belong to the Session.
+ * Symlinks are never followed, `.git` is skipped, and the walk is bounded so a
+ * huge unrelated tree cannot stall a delete dialog. When creation time is
+ * unavailable the modification time is used and the row is marked
+ * `via: 'mtime'`; directory-inherited rows are marked `via: 'directory'`.
  * @param {string} root - workspace root.
  * @param {Array<{tool: string, start: number, end: number}>} intervals
- * @param {{ skip?: Set<string>, toleranceMs?: number, maxVisited?: number, maxMatches?: number }} [options]
- * @returns {{ files: Array<{path: string, absPath: string, size: number, birthtimeMs: number|null, mtimeMs: number, via: 'birth'|'mtime'}>, truncated: boolean, visited: number }}
+ * @param {{ skip?: Set<string>, toleranceMs?: number, maxVisited?: number, maxMatches?: number, activityEnd?: number }} [options]
+ * @returns {{ files: Array<{path: string, absPath: string, size: number, birthtimeMs: number|null, mtimeMs: number, via: 'birth'|'mtime'|'directory'}>, truncated: boolean, visited: number }}
  */
 export function scanWorkspaceProduced(root, intervals, options = {}) {
-  const { skip, toleranceMs = DEFAULT_TOLERANCE_MS, maxVisited = 250000, maxMatches = 20000 } = options
+  const { skip, toleranceMs = DEFAULT_TOLERANCE_MS, maxVisited = 250000, maxMatches = 20000, activityEnd } = options
   const result = { files: [], truncated: false, visited: 0 }
   if (typeof root !== 'string' || root === '' || !isAbsolute(root)) return result
   const rootResolved = resolve(root)
   const merged = mergeIntervals(intervals, toleranceMs)
   if (merged.length === 0) return result
+  const windowStart = merged[0].start
+  const windowEnd = Number.isFinite(activityEnd)
+    ? Math.max(merged[merged.length - 1].end, activityEnd + toleranceMs)
+    : merged[merged.length - 1].end
   try {
     if (!lstatSync(rootResolved).isDirectory()) return result
   } catch {
@@ -82,7 +94,7 @@ export function scanWorkspaceProduced(root, intervals, options = {}) {
   }
   const skipKeys = skip instanceof Set ? skip : new Set()
   let stopped = false
-  const walk = (dir, depth) => {
+  const walk = (dir, depth, inheritedOwned) => {
     if (stopped || depth > 24) return
     let entries
     try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
@@ -95,13 +107,21 @@ export function scanWorkspaceProduced(root, intervals, options = {}) {
       try { st = lstatSync(full) } catch { continue }
       if (st.isSymbolicLink()) continue
       if (st.isDirectory()) {
-        if (!SKIP_DIRECTORIES.has(entry.name)) walk(full, depth + 1)
+        if (SKIP_DIRECTORIES.has(entry.name)) continue
+        let owned = inheritedOwned
+        if (!owned) {
+          const dirBirth = Number.isFinite(st.birthtimeMs) && st.birthtimeMs > 0 ? st.birthtimeMs : null
+          if (dirBirth !== null && timeInMerged(merged, dirBirth)) owned = true
+        }
+        walk(full, depth + 1, owned)
         continue
       }
       if (!st.isFile()) continue
       const birth = Number.isFinite(st.birthtimeMs) && st.birthtimeMs > 0 ? st.birthtimeMs : null
       const seenAt = birth !== null ? birth : st.mtimeMs
-      if (!timeInMerged(merged, seenAt)) continue
+      const insideWindow = timeInMerged(merged, seenAt)
+      const insideOwnedDirectory = inheritedOwned && seenAt >= windowStart && seenAt <= windowEnd
+      if (!insideWindow && !insideOwnedDirectory) continue
       const absPath = resolve(full)
       if (skipKeys.has(pathKey(absPath))) continue
       if (result.files.length >= maxMatches) { result.truncated = true; stopped = true; return }
@@ -109,11 +129,11 @@ export function scanWorkspaceProduced(root, intervals, options = {}) {
       if (rel === '' || rel.startsWith('../')) continue
       result.files.push({
         path: rel, absPath, size: st.size, birthtimeMs: birth, mtimeMs: st.mtimeMs,
-        via: birth !== null ? 'birth' : 'mtime',
+        via: insideWindow ? (birth !== null ? 'birth' : 'mtime') : 'directory',
       })
     }
   }
-  walk(rootResolved, 0)
+  walk(rootResolved, 0, false)
   result.files.sort((a, b) => a.path.localeCompare(b.path))
   return result
 }
