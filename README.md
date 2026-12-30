@@ -1,6 +1,6 @@
-# dsh-session-manager
+<h1 align="center" style="font-size: 2.6em;">dsh-session-manager</h1>
 
-[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）会话管理插件：按工作区整理和归档会话，删除的会话先进入回收站；永久删除前先核对清单，并清理会话留下和工作区里产出的文件。
+<p align="center"><a href="https://github.com/deepseek-ai/deepseek-harness">DeepSeek Harness</a>（DSH）会话管理插件：按工作区整理和归档会话，删除的会话先进入回收站；永久删除前先核对清单，并清理会话留下和工作区里产出的文件。</p>
 
 ## 功能
 
