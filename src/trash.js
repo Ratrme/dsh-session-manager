@@ -446,18 +446,48 @@ export function clearRequestImageCache(home) {
   }
 }
 
-function pruneEmptyParents(absPath, root, stopAt) {
-  let dir = dirname(absPath)
-  const stop = resolve(stopAt)
-  let guard = 0
-  while (guard++ < 64) {
-    const resolved = resolve(dir)
-    if (resolved === stop) break
-    if (!isPathInside(root, resolved)) break
-    // rmdirSync fails immediately on a non-empty directory, which avoids a
-    // full readdir per deleted file in very large trees.
-    try { rmdirSync(resolved) } catch { break }
-    dir = dirname(resolved)
+function sleepSync(ms) {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) } catch { /* best effort */ }
+}
+
+/** Remove one empty directory, retrying transient Windows locks (antivirus,
+ * indexer, a just-closed handle). Non-empty directories stop immediately. */
+function removeEmptyDirectory(dir) {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      rmdirSync(dir)
+      return true
+    } catch (error) {
+      const code = error && error.code
+      if (code === 'ENOENT') return true
+      if (code === 'ENOTEMPTY' || code === 'EEXIST') return false
+      if (attempt < 5) sleepSync(40)
+      else return false
+    }
+  }
+  return false
+}
+
+/**
+ * Remove every now-empty ancestor of the deleted files, deepest first. A
+ * first rmdir can fail transiently right after its last file is unlinked, so
+ * this runs after the whole file loop and retries instead of giving up.
+ */
+function pruneEmptyDirectories(dirs, root) {
+  const rootResolved = resolve(root)
+  const ordered = [...new Set(dirs)]
+    .filter((dir) => {
+      const resolved = resolve(dir)
+      return resolved !== rootResolved && isPathInside(rootResolved, resolved)
+    })
+    .sort((a, b) => b.length - a.length)
+  for (let pass = 0; pass < 2; pass++) {
+    let remaining = 0
+    for (const dir of ordered) {
+      if (!existsSync(dir)) continue
+      if (!removeEmptyDirectory(dir)) remaining += 1
+    }
+    if (remaining === 0) break
   }
 }
 
@@ -475,6 +505,7 @@ export function purgeTrashEntry(home, id, requestedFiles) {
   const warnings = []
   const skippedFiles = []
   const deletedFiles = []
+  const touchedDirs = new Set()
   let deletedBytes = 0
 
   if (Array.isArray(requestedFiles) && requestedFiles.length > 0 && root) {
@@ -501,11 +532,21 @@ export function purgeTrashEntry(home, id, requestedFiles) {
         unlinkSync(c.absPath)
         deletedFiles.push(c.path)
         deletedBytes += st.size
-        pruneEmptyParents(c.absPath, root, root)
+        const rootResolved = resolve(root)
+        let parent = dirname(c.absPath)
+        for (let depth = 0; depth < 128; depth++) {
+          const resolvedParent = resolve(parent)
+          if (resolvedParent === rootResolved || !isPathInside(rootResolved, resolvedParent)) break
+          touchedDirs.add(resolvedParent)
+          const up = dirname(resolvedParent)
+          if (up === resolvedParent) break
+          parent = up
+        }
       } catch (error) {
         skippedFiles.push({ path: c.path, reason: `删除失败：${error && error.message ? error.message : String(error)}` })
       }
     }
+    pruneEmptyDirectories(touchedDirs, root)
   }
 
   const attachments = cleanupAttachmentsForTrashed(home, id)

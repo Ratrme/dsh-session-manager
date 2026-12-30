@@ -259,6 +259,23 @@ test('purge deletes selected created files, prunes empty directories, keeps modi
   assert.equal(listTrash(home).items.length, 0)
 })
 
+test('purge removes nested sibling directories bottom-up after deleting every file', (t) => {
+  const { home, workspace } = tempHome(t)
+  seedSession(home, workspace, { title: '嵌套目录清理' })
+  const relFiles = ['generated/a/one.txt', 'generated/a/two.txt', 'generated/b/deep/three.txt', 'generated/root.txt']
+  const entries = relFiles.map((rel) => {
+    const abs = writeFile(join(workspace, ...rel.split('/')), 'content')
+    return journalEntry(abs, 'created')
+  })
+  journalFor(home, SESSION, workspace, entries)
+  moveSessionToTrash(home, { sessionId: SESSION, title: '嵌套目录清理', cwd: workspace, workspacePath: workspace })
+  const [result] = purgeTrashSelections(home, [{ id: SESSION, files: relFiles }])
+  assert.equal(result.ok, true)
+  assert.equal(result.deletedFiles.length, relFiles.length)
+  assert.equal(existsSync(join(workspace, 'generated')), false, 'all nested directories are removed')
+  assert.equal(existsSync(workspace), true, 'the workspace root itself is kept')
+})
+
 test('attachment cleanup is skipped whole when any other Session log cannot be read', (t) => {
   const { home, workspace } = tempHome(t)
   const hex = 'c'.repeat(64)
