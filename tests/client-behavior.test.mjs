@@ -593,6 +593,60 @@ test('permanent-delete confirmation can select every unlocked candidate, includi
   assert.deepEqual(JSON.parse(JSON.stringify(selections[0].files)), [])
 })
 
+test('permanent-delete confirmation groups files by directory, collapses large groups, and selects whole groups', async () => {
+  const { sandbox } = createRuntime()
+  const hooks = installHooks(sandbox)
+  const many = Array.from({ length: 10 }, (_, i) => ({
+    path: 'shots/deep/img-' + i + '.png', size: 100, source: 'scan', selected: false, locked: false,
+    note: '会话执行工具期间新建（按时间窗推断），请核对后勾选',
+  }))
+  const preview = [{
+    id: 'session-target', title: '分组会话',
+    workspaceFiles: [
+      { path: 'index.html', size: 50, source: 'journal', selected: true, locked: false, note: '本会话新建，之后未被修改' },
+      { path: 'shots/deep/img-locked.png', size: 1, source: 'scan', selected: false, locked: true, note: '会话结束后被修改，已保留' },
+      ...many,
+    ],
+  }]
+  let selections = null
+  const render = () => hooks.render(() => sandbox.PurgePreviewDialog({
+    preview, busy: false, error: null, onCancel() {},
+    onConfirm(value) { selections = value; return Promise.resolve() },
+  }))
+  let all = flatten(render())
+  const groupPath = all.find(node => node.type === 'span' && node.props.className === 'dshsm-groupPath')
+  assert.equal(groupPath.children.flat(Infinity).join(''), 'shots/deep/')
+  let inputs = all.filter(node => node.type === 'input')
+  assert.equal(inputs.length, 2, 'large group starts collapsed: root file and group checkbox only')
+  assert.equal(inputs[0].props.checked, true)
+  assert.equal(inputs[1].props.checked, false)
+  assert.ok(all.some(node => node.type === 'Button' && node.children.flat(Infinity).join('') === '展开'))
+
+  // The group checkbox selects every unlocked file in the group, not the locked one.
+  inputs[1].props.onChange({ target: { checked: true } })
+  all = flatten(render())
+  inputs = all.filter(node => node.type === 'input')
+  assert.equal(inputs[1].props.checked, true)
+  const meta = all.find(node => node.type === 'span' && node.props.className === 'dshsm-groupMeta')
+  assert.match(meta.children.flat(Infinity).join(''), /11 个文件.*已选 10/)
+  let confirm = all.find(node => node.type === 'Button' && node.children.flat(Infinity).join('') === '永久删除')
+  await confirm.props.onClick()
+  assert.deepEqual(JSON.parse(JSON.stringify(selections[0].files)).sort(), ['index.html', ...many.map(file => file.path)].sort())
+
+  // Expanding shows nested rows with relative names and keeps the locked row disabled.
+  const expand = all.find(node => node.type === 'Button' && node.children.flat(Infinity).join('') === '展开')
+  expand.props.onClick()
+  all = flatten(render())
+  inputs = all.filter(node => node.type === 'input')
+  assert.equal(inputs.length, 13)
+  const lockedInput = inputs.find(node => node.props.disabled === true)
+  assert.ok(lockedInput)
+  assert.ok(all.filter(node => node.type === 'span' && node.props.className === 'dshsm-checkPath')
+    .map(node => node.children.flat(Infinity).join(''))
+    .includes('img-0.png'))
+  assert.ok(all.some(node => node.type === 'Button' && node.children.flat(Infinity).join('') === '收起'))
+})
+
 test('clear-trash confirmation lists multiple sessions and submits every entry', async () => {
   const { sandbox } = createRuntime()
   const hooks = installHooks(sandbox)

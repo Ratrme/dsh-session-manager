@@ -269,6 +269,16 @@ var STYLE_TEXT = `
 .dshsm-checkItem:first-child{border-top:0}
 .dshsm-checkItem[data-locked='true']{cursor:default;opacity:.7}
 .dshsm-checkItem input{margin:3px 0 0;flex:none}
+.dshsm-checkItemNested{padding-left:26px}
+.dshsm-group{border-top:1px solid var(--dsw-alias-border-l1)}
+.dshsm-group:first-child{border-top:0}
+.dshsm-groupHeader{display:flex;gap:8px;align-items:flex-start;justify-content:space-between;padding:7px 10px;background:var(--dsw-alias-fill-l1)}
+.dshsm-groupCheck{display:flex;gap:8px;align-items:flex-start;flex:1;min-width:0;cursor:pointer}
+.dshsm-groupCheck input{margin:3px 0 0;flex:none}
+.dshsm-groupMain{display:flex;flex-direction:column;gap:1px;min-width:0}
+.dshsm-groupPath{font-size:12px;font-weight:600;line-height:18px;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
+.dshsm-groupMeta{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
+.dshsm-groupFiles{border-top:1px solid var(--dsw-alias-border-l1)}
 .dshsm-checkMain{min-width:0;display:flex;flex-direction:column;gap:2px}
 .dshsm-checkPath{word-break:break-all;color:var(--dsw-alias-label-primary)}
 .dshsm-checkNote{color:var(--dsw-alias-label-tertiary);font-size:11px}
@@ -501,6 +511,47 @@ function initialSelectionFor(entries) {
   return selection
 }
 
+function fileGroupKey(filePath) {
+  var parts = String(filePath || '').split('/')
+  parts.pop()
+  if (parts.length <= 2) return parts.join('/')
+  return parts.slice(0, 2).join('/')
+}
+
+function fileGroupLabel(key) {
+  return key === '' ? '工作区根目录' : key + '/'
+}
+
+function fileGroupDisplayPath(filePath, groupKey) {
+  if (groupKey === '') return filePath
+  var prefix = groupKey + '/'
+  return filePath.indexOf(prefix) === 0 ? filePath.slice(prefix.length) : filePath
+}
+
+function groupFilesByDirectory(files) {
+  var groups = []
+  var index = {}
+  files.forEach(function (file) {
+    var key = fileGroupKey(file.path)
+    if (!Object.prototype.hasOwnProperty.call(index, key)) {
+      index[key] = groups.length
+      groups.push({ key: key, label: fileGroupLabel(key), files: [] })
+    }
+    groups[index[key]].files.push(file)
+  })
+  return groups
+}
+
+function fileStatusLabel(file) {
+  if (file.locked === true) {
+    return typeof file.note === 'string' && file.note.indexOf('修改') >= 0 ? '已保留 · 之后被修改' : '已保留'
+  }
+  if (file.source === 'journal') return file.selected === true ? '已确认新建' : '已记录'
+  if (file.source === 'log') return '日志推断'
+  if (file.source === 'scan') return '时间窗推断'
+  return ''
+}
+
 /**
  * Confirmation for permanent deletion / emptying the recycle bin. It lists the
  * workspace files the host proposes to delete. Tracked journal files are
@@ -511,6 +562,9 @@ function PurgePreviewDialog(props) {
   var selectionState = React.useState(function () { return initialSelectionFor(entries) })
   var selection = selectionState[0]
   var setSelection = selectionState[1]
+  var expandedState = React.useState(function () { return {} })
+  var expandedGroups = expandedState[0]
+  var setExpandedGroups = expandedState[1]
   var single = entries.length === 1
   var selectedTotal = 0
   entries.forEach(function (entry) { selectedTotal += Object.keys(selection[entry.id] || {}).length })
@@ -541,6 +595,58 @@ function PurgePreviewDialog(props) {
     })
   }
 
+  function toggleGroup(entryId, group, checked) {
+    setSelection(function (prev) {
+      var next = Object.assign({}, prev)
+      next[entryId] = Object.assign({}, prev[entryId] || {})
+      group.files.forEach(function (file) {
+        if (file.locked === true) return
+        if (checked) next[entryId][file.path] = true
+        else delete next[entryId][file.path]
+      })
+      return next
+    })
+  }
+
+  function groupIsExpanded(entryId, group, map) {
+    var key = entryId + '\u0000' + group.key
+    if (Object.prototype.hasOwnProperty.call(map, key)) return map[key]
+    return group.files.length <= 8
+  }
+
+  function toggleGroupExpanded(entryId, group) {
+    setExpandedGroups(function (prev) {
+      var key = entryId + '\u0000' + group.key
+      var next = Object.assign({}, prev)
+      next[key] = !groupIsExpanded(entryId, group, prev)
+      return next
+    })
+  }
+
+  function renderFileRow(entry, file, group) {
+    var locked = file.locked === true
+    var checked = Boolean(selection[entry.id] && selection[entry.id][file.path])
+    var disabled = props.busy || locked
+    var status = fileStatusLabel(file)
+    var sizeText = typeof file.size === 'number' ? formatBytes(file.size) : ''
+    var displayPath = group ? fileGroupDisplayPath(file.path, group.key) : file.path
+    var note = locked ? (file.note || status) : status
+    return h('label', {
+      key: entry.id + ':' + file.path,
+      className: group ? 'dshsm-checkItem dshsm-checkItemNested' : 'dshsm-checkItem',
+      'data-locked': locked ? 'true' : undefined,
+    },
+      h('input', {
+        type: 'checkbox', checked: checked, disabled: disabled,
+        onChange: function (event) { toggle(entry.id, file.path, event.target.checked) },
+      }),
+      div({ className: 'dshsm-checkMain' },
+        span({ className: 'dshsm-checkPath' }, displayPath),
+        span({ className: 'dshsm-checkNote' }, note + (sizeText ? (note ? ' · ' : '') + sizeText : '')),
+      ),
+    )
+  }
+
   var listItems = []
   entries.forEach(function (entry) {
     var files = entry.workspaceFiles || []
@@ -551,25 +657,42 @@ function PurgePreviewDialog(props) {
       listItems.push(p({ key: 'none-' + entry.id, className: 'dshsm-purgeHint' }, '没有可清理的工作区文件。'))
       return
     }
-    files.forEach(function (file) {
-      var locked = file.locked === true
-      var checked = Boolean(selection[entry.id] && selection[entry.id][file.path])
-      var disabled = props.busy || locked
-      var note = file.note || (file.source === 'log' ? '由会话日志推断，请勾选确认' : '')
-      var sizeText = typeof file.size === 'number' ? formatBytes(file.size) : ''
-      listItems.push(h('label', {
-        key: entry.id + ':' + file.path,
-        className: 'dshsm-checkItem',
-        'data-locked': locked ? 'true' : undefined,
-      },
-        h('input', {
-          type: 'checkbox', checked: checked, disabled: disabled,
-          onChange: function (event) { toggle(entry.id, file.path, event.target.checked) },
-        }),
-        div({ className: 'dshsm-checkMain' },
-          span({ className: 'dshsm-checkPath' }, file.path),
-          span({ className: 'dshsm-checkNote' }, note + (sizeText ? (note ? ' · ' : '') + sizeText : '')),
+    var groups = groupFilesByDirectory(files)
+    groups.forEach(function (group) {
+      if (group.files.length === 1) {
+        listItems.push(renderFileRow(entry, group.files[0], null))
+        return
+      }
+      var unlocked = group.files.filter(function (file) { return file.locked !== true })
+      var selectedInGroup = 0
+      var bytes = 0
+      group.files.forEach(function (file) {
+        if (selection[entry.id] && selection[entry.id][file.path]) selectedInGroup += 1
+        if (typeof file.size === 'number') bytes += file.size
+      })
+      var allSelected = unlocked.length > 0 && unlocked.every(function (file) {
+        return Boolean(selection[entry.id] && selection[entry.id][file.path])
+      })
+      var expanded = groupIsExpanded(entry.id, group, expandedGroups)
+      var meta = group.files.length + ' 个文件' + (bytes > 0 ? ' · ' + formatBytes(bytes) : '')
+      if (selectedInGroup > 0) meta += ' · 已选 ' + selectedInGroup
+      var rows = expanded ? group.files.map(function (file) { return renderFileRow(entry, file, group) }) : null
+      listItems.push(h('div', { key: 'group-' + entry.id + ':' + group.key, className: 'dshsm-group' },
+        h('div', { className: 'dshsm-groupHeader' },
+          h('label', { className: 'dshsm-groupCheck' },
+            h('input', {
+              type: 'checkbox', checked: allSelected, disabled: props.busy || unlocked.length === 0,
+              'aria-label': '选择目录 ' + group.label,
+              onChange: function (event) { toggleGroup(entry.id, group, event.target.checked) },
+            }),
+            div({ className: 'dshsm-groupMain' },
+              span({ className: 'dshsm-groupPath' }, group.label),
+              span({ className: 'dshsm-groupMeta' }, meta),
+            ),
+          ),
+          h(Button, { variant: 'outline', size: 'sm', disabled: props.busy, onClick: function () { toggleGroupExpanded(entry.id, group) } }, expanded ? '收起' : '展开'),
         ),
+        rows ? div({ className: 'dshsm-groupFiles' }, rows) : null,
       ))
     })
   })
@@ -611,7 +734,7 @@ function PurgePreviewDialog(props) {
         ),
         div({ className: 'dshsm-checkList' }, listItems),
       ),
-      p({ className: 'dshsm-purgeHint' }, '未勾选的工作区文件会保留；创建后被其他会话或你修改过的文件不会被删除。按时间窗推断的会话产出默认不勾选，请核对后再选；自动清理只删除已确认无误的新建文件。'),
+      p({ className: 'dshsm-purgeHint' }, '按目录分组；文件较多的目录默认收起，勾选目录即选中其中全部可清理文件（已保留的除外）。未勾选的文件会保留；按时间窗推断的会话产出默认不勾选，请核对后再选；自动清理只删除已确认无误的新建文件。'),
       props.error ? p({ className: 'dshsm-error', role: 'alert' }, props.error) : null,
     ),
   )
