@@ -18,7 +18,7 @@
 dsh plugin --profile <profile> add @ratrme/dsh-session-manager
 ```
 
-也可以在 DSH 插件页中安装包名 `@ratrme/dsh-session-manager`（例如 `@ratrme/dsh-session-manager@1.3.0`）。
+也可以在 DSH 插件页中安装包名 `@ratrme/dsh-session-manager`（例如 `@ratrme/dsh-session-manager@1.3.1`）。
 
 支持的 DSH 版本：`>=0.4.0-rc.2`（当前在 DSH 0.4.0-rc.2 上验证）。
 

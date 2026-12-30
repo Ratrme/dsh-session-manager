@@ -1,6 +1,6 @@
 {
   "name": "@ratrme/dsh-session-manager",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "license": "MIT",
   "description": "DeepSeek Harness 会话管理插件：按工作区分组管理会话，支持归档与取消归档；删除的会话先移入回收站，可随时还原或手动永久删除；永久删除时可清理会话数据、独占附件、请求图片缓存及该会话新建的工作区文件。",
   "type": "module",

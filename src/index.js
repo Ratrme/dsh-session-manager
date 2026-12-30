@@ -24,8 +24,10 @@ import {
 /** Services the host half needs. */
 export const inject = ['webServer', 'workspaceRegistry', 'storageDomain', 'sessionPersistence']
 
-/** Max JSON body bytes accepted from the API. */
-const MAX_BODY = 1024 * 1024
+/** Max JSON body bytes accepted from the API. A permanent-delete selection can
+ * carry tens of thousands of workspace paths (a single cache tree can be
+ * > 1 MB of JSON), so keep enough headroom for large but valid selections. */
+const MAX_BODY = 32 * 1024 * 1024
 
 /** @param {import('node:http').IncomingMessage} req */
 function readBody(req) {

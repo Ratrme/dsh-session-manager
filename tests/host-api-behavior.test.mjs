@@ -195,6 +195,14 @@ test('host entry serves trash APIs and soft-delete/restore/purge lifecycle', asy
   assert.equal(inferred.selected, false)
   assert.equal('absPath' in tracked, false)
 
+  // A large selection (tens of thousands of workspace paths) can exceed 1 MB
+  // of JSON; the API must keep accepting it instead of dropping the request.
+  const bigPreview = await f.call('POST', '/session-manager/api/trash/preview', {
+    ids: [SESSION], padding: 'x'.repeat(1100000),
+  })
+  assert.equal(bigPreview.status, 200)
+  assert.equal(bigPreview.json.data.entries.length, 1)
+
   // Restore brings files, workspace membership, and archive/pin markers back.
   const restored = await f.call('POST', '/session-manager/api/trash/restore', { id: SESSION })
   assert.equal(restored.status, 200)

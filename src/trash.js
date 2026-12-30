@@ -454,9 +454,8 @@ function pruneEmptyParents(absPath, root, stopAt) {
     const resolved = resolve(dir)
     if (resolved === stop) break
     if (!isPathInside(root, resolved)) break
-    let names
-    try { names = readdirSync(resolved) } catch { break }
-    if (names.length > 0) break
+    // rmdirSync fails immediately on a non-empty directory, which avoids a
+    // full readdir per deleted file in very large trees.
     try { rmdirSync(resolved) } catch { break }
     dir = dirname(resolved)
   }
