@@ -164,7 +164,7 @@ test('host entry serves trash APIs and soft-delete/restore/purge lifecycle', asy
   assert.equal(list1.json.data[0].sessions[0].archived, false)
 
   const trash0 = await f.call('GET', '/session-manager/api/trash')
-  assert.equal(trash0.json.data.retentionDays, 7)
+  assert.equal(trash0.json.data.retentionDays, undefined)
   assert.deepEqual(trash0.json.data.items, [])
 
   // "Delete" is now a soft delete.
@@ -226,7 +226,7 @@ test('host entry serves trash APIs and soft-delete/restore/purge lifecycle', asy
   assert.deepEqual(listEnd.json.data[0].sessions, [])
 })
 
-test('host entry persists retention settings and validates them', async (t) => {
+test('host entry exposes no automatic cleanup policy or settings route', async (t) => {
   const home = join(mkdtempSync(join(tmpdir(), 'dshsm-home-')), 'home')
   mkdirSync(home, { recursive: true })
   t.after(() => { try { rmSync(join(home, '..'), { recursive: true, force: true }) } catch { /* ignore */ } })
@@ -235,15 +235,11 @@ test('host entry persists retention settings and validates them', async (t) => {
   mod.apply(f.ctx)
   t.after(() => { f.dispose(); delete process.env.DSH_TEST_HOME })
 
-  const bad = await f.call('POST', '/session-manager/api/trash/settings', { retentionDays: 9 })
-  assert.equal(bad.status, 400)
-  assert.equal(bad.json.ok, false)
-  const ok = await f.call('POST', '/session-manager/api/trash/settings', { retentionDays: 30 })
-  assert.equal(ok.status, 200)
-  assert.equal(ok.json.data.retentionDays, 30)
-  const off = await f.call('POST', '/session-manager/api/trash/settings', { retentionDays: 0 })
-  assert.equal(off.json.data.retentionDays, 0)
-  assert.equal(readFileSync(join(home, 'session-manager', 'settings.json'), 'utf8').includes('"retentionDays": 0'), true)
+  await assert.rejects(f.call('POST', '/session-manager/api/trash/settings', { retentionDays: 30 }), /route .* should be registered/)
+  assert.equal(existsSync(join(home, 'session-manager', 'settings.json')), false)
+  const trash = await f.call('GET', '/session-manager/api/trash')
+  assert.equal(trash.json.data.retentionDays, undefined)
+  assert.equal('expiresAt' in trash.json.data, false)
 
   const missing = await f.call('POST', '/session-manager/api/delete', {})
   assert.equal(missing.status, 400)

@@ -17,8 +17,8 @@ import { workspaceDomainSpec } from '@deepseek-ai/dsh-workspace'
 import { findSessionDir, listSessions, readSessionRecord } from './core.js'
 import { createOutputTracker } from './tracker.js'
 import {
-  autoPurgeExpired, finishRestore, listTrash, moveSessionToTrash, previewTrash, purgeTrashSelections,
-  readTrashMeta, restoreSessionFiles, rollbackRestoredFiles, writeSettings,
+  finishRestore, listTrash, moveSessionToTrash, previewTrash, purgeTrashSelections,
+  readTrashMeta, restoreSessionFiles, rollbackRestoredFiles,
 } from './trash.js'
 
 /** Services the host half needs. */
@@ -302,32 +302,13 @@ export function apply(ctx) {
     }
   }
 
-  const runAutoPurge = () => {
-    try {
-      const results = autoPurgeExpired(home)
-      for (const result of results) {
-        if (result.ok) ctx.logger?.info?.('dsh-session-manager: 已自动清理回收站会话 %s', result.id)
-        else ctx.logger?.warn?.('dsh-session-manager: 自动清理回收站会话 %s 未完成: %s', result.id, result.error || (result.warnings || []).join('; '))
-      }
-      return results
-    } catch (error) {
-      ctx.logger?.warn?.('dsh-session-manager: 自动清理回收站失败: %s', error)
-      return []
-    }
-  }
-
-  // Reconcile ghosts after startup, then register the output tracker and
-  // retention timers. All are attached to the plugin lifetime.
+  // Reconcile ghosts once after startup. The recycle bin is never purged
+  // automatically: entries stay until the user permanently deletes them.
   const startupTimer = setTimeout(() => {
     void reconcileGhosts().catch((error) => { ctx.logger?.warn?.('dsh-session-manager: ghost reconcile failed: %s', error) })
-    runAutoPurge()
   }, 2500)
   if (typeof startupTimer.unref === 'function') startupTimer.unref()
   ctx.effect(() => () => { clearTimeout(startupTimer) }, 'dsh-session-manager: startup reconcile')
-
-  const retentionTimer = setInterval(() => { runAutoPurge() }, 30 * 60 * 1000)
-  if (typeof retentionTimer.unref === 'function') retentionTimer.unref()
-  ctx.effect(() => () => { clearInterval(retentionTimer) }, 'dsh-session-manager: trash retention timer')
 
   const tracker = createOutputTracker(ctx, home)
   ctx.on('session/event', (session, event) => { tracker.onSessionEvent(session, event) })
@@ -413,22 +394,6 @@ export function apply(ctx) {
       method: 'GET',
       path: '/session-manager/api/trash',
       async handler(req, res) {
-        runAutoPurge()
-        sendJson(res, 200, { ok: true, data: listTrash(home) })
-      },
-    },
-    {
-      method: 'POST',
-      path: '/session-manager/api/trash/settings',
-      async handler(req, res) {
-        const body = await readBody(req)
-        try {
-          writeSettings(home, { retentionDays: body?.retentionDays })
-        } catch (error) {
-          sendJson(res, 400, { ok: false, error: errorMessage(error) })
-          return
-        }
-        runAutoPurge()
         sendJson(res, 200, { ok: true, data: listTrash(home) })
       },
     },

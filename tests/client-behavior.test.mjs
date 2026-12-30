@@ -160,31 +160,30 @@ function registered(ctx, sandbox) {
   return { entries, effects }
 }
 
-test('registers the settings page, archived-row delete action, and overlay confirmation', () => {
+test('registers the settings page, workspace header entry, archived-row action, and overlay confirmation', () => {
   const { sandbox } = createRuntime()
   const { entries, effects } = registered({}, sandbox)
   assert.deepEqual(
-    entries.map(({ options }) => [options.name, options.id, options.order]),
+    entries.map(({ options }) => [options.name, options.id ?? options.key, options.order ?? null]),
     [
       ['settings.section', 'session-manager', 16],
+      ['settings.section.icon', 'session-manager', null],
+      ['sidebar.workspaces.header.action', 'session-manager.open', 100],
       ['sidebar.workspaces.session.row.action', 'session-manager.delete-archived', 150],
       ['shell.overlay', 'session-manager.delete-confirm', 60],
-      ['sidebar.workspaces.header.action', 'session-manager.trash', 100],
-      ['shell.overlay', 'session-manager.trash-overlay', 61],
     ],
   )
-  assert.equal(typeof entries[1].component, 'function')
-  assert.equal(typeof entries[2].component, 'function')
-  assert.equal(typeof entries[3].component, 'function')
-  assert.equal(typeof entries[4].component, 'function')
+  for (const entry of entries) assert.equal(typeof entry.component, 'function')
   assert.deepEqual(effects.map(({ label }) => label), ['dsh-session-manager: archived search delete action'])
   assert.equal(typeof effects[0].dispose, 'function')
+  assert.equal(sandbox.inject.includes('uiWorkspace'), true)
+  assert.equal(sandbox.inject.includes('layout'), false)
 })
 
 test('workspace row action renders only for archived Sessions and requests the exact Session', () => {
   const { sandbox, dispatched } = createRuntime()
   const { entries } = registered({}, sandbox)
-  const Button = entries[1].component
+  const Button = entries.find(({ options }) => options.name === 'sidebar.workspaces.session.row.action').component
   const props = {
     sessionId: 'session-archived',
     displayTitle: '已归档的会话',
@@ -333,6 +332,92 @@ test('settings rows show Delete only for archived sessions', () => {
   assert.deepEqual(buttonLabels(archivedTree), ['取消归档', '删除'])
 })
 
+function archiveFixture(sandbox, options = {}) {
+  let state = {
+    groups: [{
+      workspaceId: 'workspace-1', title: 'deepeek', path: 'D:\\code\\deepeek',
+      sessions: options.sessions || [
+        { id: 'session-current', title: '当前会话', archived: false },
+        { id: 'session-next', title: '另一个会话', archived: false },
+      ],
+    }],
+    loading: false, error: null, notice: null, tab: 'active', confirm: undefined, busy: false, query: '', trashCount: 0,
+  }
+  sandbox.React.useState = () => [state, value => {
+    state = typeof value === 'function' ? value(state) : value
+  }]
+  sandbox.React.useEffect = () => {}
+  const opened = []
+  const selected = []
+  const requests = []
+  const sessions = {
+    list: {
+      getSnapshot() {
+        return {
+          byId: {
+            'session-current': { id: 'session-current', blank: false, retainedBy: { mainView: 1 } },
+            'session-next': { id: 'session-next', blank: false, retainedBy: {} },
+          },
+        }
+      },
+      subscribe() { return () => {} },
+    },
+  }
+  sandbox.fetch = async (url, fetchOptions) => {
+    requests.push({ url, options: fetchOptions })
+    if (url === '/session-manager/api/list') return { ok: true, json: async () => ({ ok: true, data: state.groups }) }
+    if (url === '/session-manager/api/trash') return { ok: true, json: async () => ({ ok: true, data: { items: [], retentionDays: 7 } }) }
+    if (url === '/session-manager/api/archive') return { ok: true, json: async () => ({ ok: true }) }
+    throw new Error('unexpected ' + url)
+  }
+  registered({
+    sessions,
+    uiWorkspace: { openSession(id) { opened.push(id) } },
+    layout: { selectPanel(id) { selected.push(id) } },
+  }, sandbox)
+  return { opened, selected, requests, getState: () => state }
+}
+
+test('archiving the Session currently shown hands the main view to another Session first (settings mode)', async () => {
+  const { sandbox } = createRuntime()
+  const fixture = archiveFixture(sandbox)
+  const tree = sandbox.SessionManagerSection()
+  const archive = flatten(tree).find(node => node.type === 'Button' && node.children.flat(Infinity).join('') === '归档')
+  assert.ok(archive)
+  await archive.props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(fixture.opened, ['session-next'], 'open another Session before archiving the displayed one')
+  assert.deepEqual(fixture.selected, [], 'settings mode keeps the underlying layout alone')
+  assert.equal(fixture.requests.some(r => r.url === '/session-manager/api/archive'
+    && JSON.parse(r.options.body).sessionId === 'session-current'), true)
+})
+
+test('archiving a background Session posts directly, and the only active Session is never archived blindly', async () => {
+  const { sandbox } = createRuntime()
+  const fixture = archiveFixture(sandbox, {
+    sessions: [{ id: 'session-next', title: '后台会话', archived: false }],
+  })
+  let tree = sandbox.SessionManagerSection()
+  let archive = flatten(tree).find(node => node.type === 'Button' && node.children.flat(Infinity).join('') === '归档')
+  await archive.props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(fixture.opened, [], 'a non-current Session needs no main-view switch')
+  assert.equal(fixture.requests.some(r => r.url === '/session-manager/api/archive'), true)
+
+  // With only the displayed Session left there is no safe hand-off target.
+  const { sandbox: sandbox2 } = createRuntime()
+  const solo = archiveFixture(sandbox2, {
+    sessions: [{ id: 'session-current', title: '唯一会话', archived: false }],
+  })
+  tree = sandbox2.SessionManagerSection()
+  archive = flatten(tree).find(node => node.type === 'Button' && node.children.flat(Infinity).join('') === '归档')
+  await archive.props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(solo.opened, [])
+  assert.equal(solo.requests.some(r => r.url === '/session-manager/api/archive'), false)
+  assert.match(String(solo.getState().notice), /唯一未归档|切换到其他会话/)
+})
+
 test('overlay confirmation posts the exact Session to delete and closes on success', async () => {
   const { sandbox, window } = createRuntime()
   const hooks = []
@@ -426,40 +511,36 @@ function installHooks(sandbox) {
   }
 }
 
-test('workspace header trash icon is registered in the header action slot and opens the recycle bin', () => {
-  const { sandbox, dispatched } = createRuntime()
-  const { entries } = registered({}, sandbox)
+test('workspace header button opens Settings directly on the session management section', () => {
+  const { sandbox } = createRuntime()
+  const targets = []
+  const { entries } = registered({
+    get(name) {
+      return name === 'settingsNavigation' ? { open(target) { targets.push(target) } } : undefined
+    },
+  }, sandbox)
+  assert.equal(entries.some(({ options }) => options.name === 'sidebar.panellist'), false)
+  assert.equal(entries.some(({ options }) => options.name === 'main'), false)
   const entry = entries.find(({ options }) => options.name === 'sidebar.workspaces.header.action')
   assert.ok(entry)
-  assert.equal(entry.options.id, 'session-manager.trash')
+  assert.equal(entry.options.id, 'session-manager.open')
+  assert.equal(entry.options.order, 100)
+  assert.equal(entry.options.label(), '会话管理')
   const button = entry.component()
   assert.equal(button.type, 'button')
-  assert.equal(button.props['aria-label'], '回收站')
-  assert.equal(button.props.title, '回收站')
-  assert.equal(flatten(button).some(node => node.type === sandbox.TrashIcon), true)
-  assert.equal(flatten(sandbox.TrashIcon({ size: 16 })).some(node => node.type === 'svg'), true)
+  assert.equal(button.props.className, 'dshsm-headerAction')
+  assert.equal(button.props['aria-label'], '会话管理')
+  assert.equal(button.props.title, '会话管理')
+  assert.ok(flatten(button).some(node => node.type === 'svg'))
   button.props.onClick()
-  assert.equal(dispatched.length, 1)
-  assert.equal(dispatched[0].type, 'dsh-session-manager:open-trash')
+  assert.equal(targets.length, 1)
+  assert.equal(targets[0].section, 'session-manager')
+  const settingsIcon = entries.find(({ options }) => options.name === 'settings.section.icon' && options.id === 'session-manager')
+  assert.ok(settingsIcon)
+  assert.ok(flatten(settingsIcon.component({ size: 16, active: true })).some(node => node.type === 'svg'))
 })
 
-test('sidebar recycle-bin overlay opens on the event and embeds the shared trash panel', () => {
-  const { sandbox, window } = createRuntime()
-  const hooks = installHooks(sandbox)
-  const render = () => hooks.render(() => sandbox.TrashOverlayHost())
-  assert.equal(render(), null)
-  const cleanup = hooks.effects.shift().effect()
-  window.dispatchEvent(new sandbox.CustomEvent('dsh-session-manager:open-trash'))
-  const tree = render()
-  assert.equal(tree.type, 'Modal')
-  assert.equal(tree.props.title, '回收站')
-  const panel = flatten(tree).find(node => node.type === sandbox.TrashPanel)
-  assert.ok(panel)
-  assert.equal(panel.props.inOverlay, true)
-  cleanup()
-})
-
-test('recycle bin panel renders retention choices, entries, and restore/permanent-delete actions', () => {
+test('recycle bin panel has no auto-cleanup controls and keeps restore/permanent-delete actions', () => {
   const { sandbox } = createRuntime()
   let state = {
     loading: false,
@@ -468,7 +549,6 @@ test('recycle bin panel renders retention choices, entries, and restore/permanen
       workspaceTitle: 'deeepseek', workspacePath: 'D:\\code\\deeepseek',
       deletedAt: '2026-12-29T01:02:03.000Z', sizeBytes: 2048, archived: true,
     }],
-    retentionDays: 7,
     error: null, actionError: null, busy: false, preview: null, previewError: null,
   }
   sandbox.React.useState = () => [state, value => { state = typeof value === 'function' ? value(state) : value }]
@@ -481,36 +561,9 @@ test('recycle bin panel renders retention choices, entries, and restore/permanen
   assert.ok(labels.includes('清空回收站'))
   assert.equal(all.some(node => String(node.props?.className || '').includes('dshsm-trashRow')), true)
   assert.equal(all.some(node => node.type === 'span' && node.children.flat(Infinity).join('') === '已删除的会话'), true)
-  const select = all.find(node => node.type === 'select')
-  assert.equal(select.props.value, '7')
-  assert.equal(select.props['aria-label'], '自动清理保留期限')
-  const options = all.filter(node => node.type === 'option')
-  assert.deepEqual(options.map(node => node.props.value), ['3', '7', '30', '0'])
-  assert.equal(options[3].children.flat(Infinity).join(''), '永久保留')
-})
-
-test('changing the retention select posts the new value and notifies the parent', async () => {
-  const { sandbox } = createRuntime()
-  let state = {
-    loading: false, items: [{ id: 'session-trashed', title: '已删除', workspaceTitle: 'w', workspacePath: 'C:\\w' }],
-    retentionDays: 7, error: null, actionError: null, busy: false, preview: null, previewError: null,
-  }
-  sandbox.React.useState = () => [state, value => { state = typeof value === 'function' ? value(state) : value }]
-  sandbox.React.useEffect = () => {}
-  let request = null
-  sandbox.fetch = async (url, options) => {
-    request = { url, options }
-    return { ok: true, json: async () => ({ ok: true, data: { items: [], retentionDays: 30 } }) }
-  }
-  let changed = 0
-  const tree = sandbox.TrashPanel({ onChanged() { changed += 1 } })
-  const select = flatten(tree).find(node => node.type === 'select')
-  await select.props.onChange({ target: { value: '30' } })
-  assert.equal(request.url, '/session-manager/api/trash/settings')
-  assert.equal(request.options.method, 'POST')
-  assert.equal(JSON.parse(request.options.body).retentionDays, 30)
-  assert.equal(changed, 1)
-  assert.equal(state.retentionDays, 30)
+  assert.equal(all.some(node => node.type === 'select'), false, 'the auto-cleanup policy selector is gone')
+  assert.equal(all.some(node => node.type === 'option'), false)
+  assert.equal(all.some(node => node.type === 'span' && node.children.flat(Infinity).join('').includes('不会自动清理')), true)
 })
 
 test('permanent-delete confirmation prechecks tracked files, leaves legacy candidates opt-in, and returns selections', async () => {
@@ -534,14 +587,22 @@ test('permanent-delete confirmation prechecks tracked files, leaves legacy candi
   const modal = all.find(node => node.type === 'Modal')
   assert.equal(modal.props.title, '永久删除会话')
   assert.equal(modal.props.description, '确定永久删除会话“样本会话”吗？此操作不可恢复。')
+  const summaryValue = all.find(node => node.type === 'span' && node.props.className === 'dshsm-purgeSummaryValue')
+  assert.equal(summaryValue.children.flat(Infinity).join(''), '1 个文件')
+  const pills = all.filter(node => node.type === 'span' && node.props.className === 'dshsm-statPill')
+    .map(node => node.children.flat(Infinity).filter(child => typeof child === 'string').join(''))
+  assert.deepEqual(pills, ['已确认新建 1', '待确认推断 1', '已保留 1'])
   let inputs = all.filter(node => node.type === 'input')
-  assert.equal(inputs.length, 3)
+  assert.equal(inputs.length, 2, 'locked files use a lock glyph instead of a checkbox')
   assert.equal(inputs[0].props.checked, true)
   assert.equal(inputs[0].props.disabled, false)
   assert.equal(inputs[1].props.checked, false)
   assert.equal(inputs[1].props.disabled, false)
-  assert.equal(inputs[2].props.checked, false)
-  assert.equal(inputs[2].props.disabled, true, 'later-modified files cannot be selected')
+  const lockedRow = all.find(node => node.type === 'div' && node.props?.['data-locked'] === 'true')
+  assert.ok(lockedRow)
+  assert.equal(String(lockedRow.props.className).includes('dshsm-fileRowLocked'), true)
+  assert.equal(flatten(lockedRow).some(node => node.type === 'input'), false)
+  assert.equal(flatten(lockedRow).some(node => String(node.props?.className || '') === 'dshsm-fileLock'), true)
   let confirm = all.find(node => node.type === 'Button' && node.children.flat(Infinity).join('') === '永久删除')
   await confirm.props.onClick()
   assert.deepEqual(JSON.parse(JSON.stringify(selections)), [{ id: 'session-target', files: ['out/created.txt'] }])
@@ -578,8 +639,10 @@ test('permanent-delete confirmation can select every unlocked candidate, includi
   await bulk('全选可清理项').props.onClick()
   all = flatten(render())
   let inputs = all.filter(node => node.type === 'input')
-  assert.deepEqual(inputs.map(node => node.props.checked), [true, true, false])
-  assert.equal(inputs[2].props.disabled, true, 'locked files stay unselectable')
+  assert.deepEqual(inputs.map(node => node.props.checked), [true, true])
+  const lockedRow = all.find(node => node.type === 'div' && node.props?.['data-locked'] === 'true')
+  assert.ok(lockedRow)
+  assert.equal(flatten(lockedRow).some(node => node.type === 'input'), false, 'locked files stay unselectable')
   let confirm = all.find(node => node.type === 'Button' && node.children.flat(Infinity).join('') === '永久删除')
   await confirm.props.onClick()
   assert.deepEqual(JSON.parse(JSON.stringify(selections[0].files)).sort(), ['generated/shot.png', 'out/created.txt'])
@@ -587,7 +650,7 @@ test('permanent-delete confirmation can select every unlocked candidate, includi
   await bulk('取消全选').props.onClick()
   all = flatten(render())
   inputs = all.filter(node => node.type === 'input')
-  assert.deepEqual(inputs.map(node => node.props.checked), [false, false, false])
+  assert.deepEqual(inputs.map(node => node.props.checked), [false, false])
   confirm = all.find(node => node.type === 'Button' && node.children.flat(Infinity).join('') === '永久删除')
   await confirm.props.onClick()
   assert.deepEqual(JSON.parse(JSON.stringify(selections[0].files)), [])
@@ -614,37 +677,89 @@ test('permanent-delete confirmation groups files by directory, collapses large g
     onConfirm(value) { selections = value; return Promise.resolve() },
   }))
   let all = flatten(render())
-  const groupPath = all.find(node => node.type === 'span' && node.props.className === 'dshsm-groupPath')
+  const groupPath = all.find(node => node.type === 'span' && node.props.className === 'dshsm-fileGroupName')
   assert.equal(groupPath.children.flat(Infinity).join(''), 'shots/deep/')
   let inputs = all.filter(node => node.type === 'input')
   assert.equal(inputs.length, 2, 'large group starts collapsed: root file and group checkbox only')
   assert.equal(inputs[0].props.checked, true)
   assert.equal(inputs[1].props.checked, false)
-  assert.ok(all.some(node => node.type === 'Button' && node.children.flat(Infinity).join('') === '展开'))
+  const chevron = () => all.find(node => node.type === 'button' && node.props?.className === 'dshsm-chevronBtn')
+  assert.ok(chevron())
+  assert.equal(chevron().props['aria-expanded'], false)
 
   // The group checkbox selects every unlocked file in the group, not the locked one.
   inputs[1].props.onChange({ target: { checked: true } })
   all = flatten(render())
   inputs = all.filter(node => node.type === 'input')
   assert.equal(inputs[1].props.checked, true)
-  const meta = all.find(node => node.type === 'span' && node.props.className === 'dshsm-groupMeta')
+  const meta = all.find(node => node.type === 'span' && node.props.className === 'dshsm-fileGroupMeta')
   assert.match(meta.children.flat(Infinity).join(''), /11 个文件.*已选 10/)
   let confirm = all.find(node => node.type === 'Button' && node.children.flat(Infinity).join('') === '永久删除')
   await confirm.props.onClick()
   assert.deepEqual(JSON.parse(JSON.stringify(selections[0].files)).sort(), ['index.html', ...many.map(file => file.path)].sort())
 
-  // Expanding shows nested rows with relative names and keeps the locked row disabled.
-  const expand = all.find(node => node.type === 'Button' && node.children.flat(Infinity).join('') === '展开')
-  expand.props.onClick()
+  // Expanding shows nested rows with relative names and keeps the locked row read-only.
+  chevron().props.onClick()
   all = flatten(render())
   inputs = all.filter(node => node.type === 'input')
-  assert.equal(inputs.length, 13)
-  const lockedInput = inputs.find(node => node.props.disabled === true)
-  assert.ok(lockedInput)
-  assert.ok(all.filter(node => node.type === 'span' && node.props.className === 'dshsm-checkPath')
+  assert.equal(inputs.length, 12, 'root file + group checkbox + 10 unlocked rows; the locked row has no input')
+  const lockedRow = all.find(node => node.type === 'div' && node.props?.['data-locked'] === 'true')
+  assert.ok(lockedRow)
+  assert.equal(flatten(lockedRow).some(node => node.type === 'input'), false)
+  assert.ok(all.filter(node => node.type === 'span' && node.props.className === 'dshsm-fileName')
     .map(node => node.children.flat(Infinity).join(''))
     .includes('img-0.png'))
-  assert.ok(all.some(node => node.type === 'Button' && node.children.flat(Infinity).join('') === '收起'))
+  assert.equal(chevron().props['aria-expanded'], true)
+  assert.match(chevron().props['aria-label'], /^收起 /)
+})
+
+test('permanent-delete confirmation summarizes file categories and filters the list', () => {
+  const { sandbox } = createRuntime()
+  const hooks = installHooks(sandbox)
+  const preview = [{
+    id: 'session-target', title: '筛选会话',
+    workspaceFiles: [
+      { path: 'shots/a-confirmed.txt', size: 10, source: 'journal', selected: true, locked: false, note: '本会话新建' },
+      { path: 'shots/a-inferred.png', size: 20, source: 'scan', selected: false, locked: false, note: '按时间窗推断' },
+      { path: 'shots/a-kept.txt', size: 30, source: 'journal', selected: false, locked: true, note: '之后被修改，已保留' },
+      { path: 'root-inferred.txt', size: 40, source: 'scan', selected: false, locked: false, note: '按时间窗推断' },
+    ],
+  }]
+  const render = () => hooks.render(() => sandbox.PurgePreviewDialog({
+    preview, busy: false, error: null, onCancel() {}, onConfirm() { return Promise.resolve() },
+  }))
+  const fileNames = tree => flatten(tree)
+    .filter(node => node.type === 'span' && node.props?.className === 'dshsm-fileName')
+    .map(node => node.children.flat(Infinity).join(''))
+  const chip = (tree, id) => flatten(tree)
+    .find(node => node.type === 'button' && node.props?.className === 'dshsm-filterChip' && node.props['data-filter'] === id)
+
+  let all = flatten(render())
+  assert.equal(all.find(node => node.type === 'span' && node.props.className === 'dshsm-purgeSummaryValue').children.flat(Infinity).join(''), '1 个文件')
+  assert.equal(all.find(node => node.type === 'span' && node.props.className === 'dshsm-purgeSummarySize').children.flat(Infinity).join(''), '10 B')
+  const pills = all.filter(node => node.type === 'span' && node.props.className === 'dshsm-statPill')
+    .map(node => node.children.flat(Infinity).filter(child => typeof child === 'string').join(''))
+  assert.deepEqual(pills, ['已确认新建 1', '待确认推断 2', '已保留 1'])
+  assert.deepEqual(all.filter(node => node.type === 'button' && node.props?.className === 'dshsm-filterChip')
+    .map(node => node.props['data-filter']), ['all', 'confirmed', 'inferred', 'kept'])
+
+  // 待确认：只显示可勾选的推断文件，不显示已确认和已保留的文件。
+  chip(render(), 'inferred').props.onClick()
+  let tree = render()
+  assert.deepEqual(fileNames(tree).sort(), ['a-inferred.png', 'root-inferred.txt'])
+  assert.equal(chip(tree, 'inferred').props['data-active'], 'true')
+
+  // 已确认：只显示已确认的新建文件。
+  chip(render(), 'confirmed').props.onClick()
+  tree = render()
+  assert.deepEqual(fileNames(tree), ['a-confirmed.txt'])
+
+  // 已保留：只显示锁定文件，全部没有可勾选复选框。
+  chip(render(), 'kept').props.onClick()
+  tree = render()
+  assert.deepEqual(fileNames(tree), ['a-kept.txt'])
+  assert.equal(flatten(tree).filter(node => node.type === 'input').length, 0)
+  assert.ok(flatten(tree).some(node => node.props?.className === 'dshsm-fileLock'))
 })
 
 test('clear-trash confirmation lists multiple sessions and submits every entry', async () => {
@@ -682,9 +797,10 @@ test('settings page adds the recycle bin tab and mounts the shared trash panel t
   sandbox.React.useEffect = () => {}
   const tree = sandbox.SessionManagerSection()
   const all = flatten(tree)
-  const tabs = all.filter(node => node.type === 'button' && node.props?.role === 'tab')
-    .map(node => node.children.flat(Infinity).join(''))
-  assert.deepEqual(tabs, ['未归档', '归档', '回收站'])
+  const tabButtons = all.filter(node => node.type === 'button' && node.props?.role === 'tab')
+  assert.deepEqual(tabButtons.map(node => node.props['data-tab']), ['active', 'archived', 'trash'])
+  assert.deepEqual(tabButtons.map(node => flatten(node).find(child => String(child.props?.className || '').includes('dshsm-tabLabel')).children.flat(Infinity).join('')), ['未归档', '归档', '回收站'])
+  assert.equal(all.some(node => String(node.props?.className || '') === 'dshsm-tabCount'), true)
   const panel = all.find(node => node.type === sandbox.TrashPanel)
   assert.ok(panel)
   assert.equal(typeof panel.props.onChanged, 'function')

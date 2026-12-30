@@ -1,6 +1,5 @@
 /**
- * dsh-session-manager — recycle bin (trash), retention settings, and
- * permanent-delete cleanup.
+ * dsh-session-manager — recycle bin (trash) and permanent-delete cleanup.
  *
  * Soft delete moves a Session out of DSH's `sessions/` tree into a plugin-
  * owned trash entry, together with its project-cache record. DSH scans the
@@ -21,48 +20,9 @@ import {
 } from './session-log.js'
 import { scanWorkspaceProduced } from './workspace-scan.js'
 
-export const DEFAULT_RETENTION_DAYS = 7
-export const RETENTION_OPTIONS = [3, 7, 30, 0] // 0 means keep forever
-
 export function managerDir(home) { return join(home, 'session-manager') }
 export function trashRoot(home) { return join(home, 'session-manager', 'trash') }
 export function trashEntryDir(home, id) { return join(trashRoot(home), encodeSegment(id)) }
-export function settingsFile(home) { return join(home, 'session-manager', 'settings.json') }
-
-function validRetention(value) {
-  const n = Number(value)
-  return RETENTION_OPTIONS.includes(n) ? n : null
-}
-
-/** @returns {{retentionDays: number}} */
-export function readSettings(home) {
-  try {
-    const json = JSON.parse(readFileSync(settingsFile(home), 'utf8'))
-    const days = validRetention(json?.retentionDays)
-    return { retentionDays: days === null ? DEFAULT_RETENTION_DAYS : days }
-  } catch {
-    return { retentionDays: DEFAULT_RETENTION_DAYS }
-  }
-}
-
-export function writeSettings(home, patch) {
-  const next = { ...readSettings(home) }
-  if (patch && typeof patch === 'object' && 'retentionDays' in patch) {
-    const days = validRetention(patch.retentionDays)
-    if (days === null) throw new Error('retentionDays 只能是 3、7、30 或 0（永久）')
-    next.retentionDays = days
-  }
-  mkdirSync(managerDir(home), { recursive: true })
-  const file = settingsFile(home)
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
-  writeFileSync(tmp, JSON.stringify({ version: 1, ...next }, null, 2) + '\n', 'utf8')
-  renameSync(tmp, file)
-  return next
-}
-
-export function normalizeRetentionSelection(value) {
-  return validRetention(value)
-}
 
 function normalizeRel(value) {
   if (typeof value !== 'string') return ''
@@ -111,14 +71,7 @@ export function readTrashMeta(home, id) {
   return readMetaFile(trashEntryDir(home, id), id)
 }
 
-function expiryOf(meta, retentionDays) {
-  if (!retentionDays) return null
-  const started = Date.parse(meta.deletedAt)
-  if (!Number.isFinite(started)) return null
-  return new Date(started + retentionDays * 24 * 3600 * 1000).toISOString()
-}
-
-function publicTrashItem(home, meta, retentionDays) {
+function publicTrashItem(home, meta) {
   const dir = trashEntryDir(home, meta.sessionId)
   return {
     id: meta.sessionId,
@@ -128,7 +81,6 @@ function publicTrashItem(home, meta, retentionDays) {
     workspacePath: meta.workspacePath || meta.cwd || null,
     cwd: meta.cwd || null,
     deletedAt: meta.deletedAt || null,
-    expiresAt: expiryOf(meta, retentionDays),
     archived: meta.archived === true,
     pinned: meta.pinned === true,
     sizeBytes: Number.isFinite(meta.sizeBytes) ? meta.sizeBytes : 0,
@@ -154,9 +106,7 @@ export function listTrashMetas(home) {
 }
 
 export function listTrash(home) {
-  const settings = readSettings(home)
-  const items = listTrashMetas(home).map((meta) => publicTrashItem(home, meta, settings.retentionDays))
-  return { items, retentionDays: settings.retentionDays }
+  return { items: listTrashMetas(home).map((meta) => publicTrashItem(home, meta)) }
 }
 
 /**
@@ -393,7 +343,7 @@ function otherSessionCreatedKeys(home, exceptSessionId) {
   return keys
 }
 
-function publicMeta(meta, retentionDays, home) {
+function publicMeta(meta, home) {
   const dir = trashEntryDir(home, meta.sessionId)
   return {
     id: meta.sessionId,
@@ -403,7 +353,6 @@ function publicMeta(meta, retentionDays, home) {
     workspacePath: meta.workspacePath || meta.cwd || null,
     cwd: meta.cwd || null,
     deletedAt: meta.deletedAt || null,
-    expiresAt: expiryOf(meta, retentionDays),
     archived: meta.archived === true,
     pinned: meta.pinned === true,
     sizeBytes: Number.isFinite(meta.sizeBytes) ? meta.sizeBytes : 0,
@@ -413,13 +362,12 @@ function publicMeta(meta, retentionDays, home) {
 
 /** Preview what permanent deletion would clean for the given trash ids. */
 export function previewTrash(home, ids) {
-  const settings = readSettings(home)
   const entries = []
   for (const id of ids) {
     const meta = readTrashMeta(home, id)
     if (!meta) continue
     const candidates = computeWorkspaceCandidates(home, meta).map(({ absPath, expectedHash, ...rest }) => rest)
-    entries.push({ ...publicMeta(meta, settings.retentionDays, home), workspaceFiles: candidates })
+    entries.push({ ...publicMeta(meta, home), workspaceFiles: candidates })
   }
   return entries
 }
@@ -598,30 +546,6 @@ export function purgeTrashSelections(home, selections) {
       results.push(purgeTrashEntry(home, id, selection && selection.files))
     } catch (error) {
       results.push({ id, ok: false, error: error && error.message ? error.message : String(error) })
-    }
-  }
-  return results
-}
-
-/**
- * Auto-purge entries older than the retention window. Never selects legacy
- * log-inferred files: only journal-verified, unchanged created files are
- * removed automatically.
- */
-export function autoPurgeExpired(home, now = Date.now()) {
-  const settings = readSettings(home)
-  if (!settings.retentionDays) return []
-  const results = []
-  for (const meta of listTrashMetas(home)) {
-    const started = Date.parse(meta.deletedAt)
-    if (!Number.isFinite(started)) continue
-    if (now - started < settings.retentionDays * 24 * 3600 * 1000) continue
-    const candidates = computeWorkspaceCandidates(home, meta)
-    const files = candidates.filter((c) => c.source === 'journal' && c.selected && !c.locked).map((c) => c.path)
-    try {
-      results.push({ ...purgeTrashEntry(home, meta.sessionId, files), auto: true })
-    } catch (error) {
-      results.push({ id: meta.sessionId, ok: false, auto: true, error: error && error.message ? error.message : String(error) })
     }
   }
   return results

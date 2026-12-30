@@ -5,9 +5,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
 import {
-  autoPurgeExpired, cleanupAttachmentsForTrashed, computeWorkspaceCandidates, DEFAULT_RETENTION_DAYS,
-  finishRestore, listTrash, moveSessionToTrash, previewTrash, purgeTrashSelections, readSettings, readTrashMeta,
-  restoreSessionFiles, rollbackRestoredFiles, writeSettings,
+  cleanupAttachmentsForTrashed, computeWorkspaceCandidates, finishRestore, listTrash, moveSessionToTrash,
+  previewTrash, purgeTrashSelections, readTrashMeta, restoreSessionFiles, rollbackRestoredFiles,
 } from '../src/trash.js'
 import { deriveJournalCandidates, inspectFile, mergeJournalTurn, readJournal, writeJournal } from '../src/journal.js'
 import {
@@ -95,17 +94,6 @@ function journalEntry(absPath, action) {
   return { path: absPath, absPath, action, hash: info?.hash ?? null, size: info?.size ?? null, mtimeMs: info?.mtimeMs ?? null }
 }
 
-test('settings default to seven days and accept only 3, 7, 30 or permanent', (t) => {
-  const { home } = tempHome(t)
-  assert.equal(DEFAULT_RETENTION_DAYS, 7)
-  assert.deepEqual(readSettings(home), { retentionDays: 7 })
-  assert.throws(() => writeSettings(home, { retentionDays: 5 }))
-  assert.equal(writeSettings(home, { retentionDays: 30 }).retentionDays, 30)
-  assert.equal(writeSettings(home, { retentionDays: 0 }).retentionDays, 0)
-  assert.deepEqual(readSettings(home), { retentionDays: 0 })
-  assert.equal(writeSettings(home, { retentionDays: '3' }).retentionDays, 3)
-})
-
 test('soft delete moves the Session and projcache into trash; restore brings both back', (t) => {
   const { home, workspace } = tempHome(t)
   const seeded = seedSession(home, workspace, { title: '归档后要删除' })
@@ -125,13 +113,12 @@ test('soft delete moves the Session and projcache into trash; restore brings bot
   assert.ok(meta.sizeBytes > 0)
 
   const listed = listTrash(home)
-  assert.equal(listed.retentionDays, 7)
+  assert.equal(listed.retentionDays, undefined, 'trash entries never expire automatically')
+  assert.equal(listed.items[0].expiresAt, undefined)
   assert.equal(listed.items.length, 1)
   assert.equal(listed.items[0].id, SESSION)
   assert.equal(listed.items[0].title, '归档后要删除')
   assert.equal(listed.items[0].archived, true)
-  const expected = Date.parse(meta.deletedAt) + 7 * 24 * 3600 * 1000
-  assert.equal(Date.parse(listed.items[0].expiresAt), expected)
 
   // A second soft delete of the same Session is refused.
   assert.throws(() => moveSessionToTrash(home, { sessionId: SESSION, cwd: workspace }), /已在回收站/)
@@ -288,40 +275,6 @@ test('attachment cleanup is skipped whole when any other Session log cannot be r
   assert.equal(result.skipped, true)
   assert.equal(existsSync(object), true)
   assert.match(result.warnings.join('\n'), /跳过附件清理/)
-})
-
-test('auto purge removes entries past retention and never selects legacy log-inferred files', (t) => {
-  const { home, workspace } = tempHome(t)
-  const created = writeFile(join(workspace, 'output', 'fresh.txt'), 'created output')
-  const legacy = writeFile(join(workspace, 'legacy', 'old.md'), 'legacy output')
-  seedSession(home, workspace, {
-    title: '自动清理',
-    events: [{ type: 'tool/call', data: { name: 'apply_patch', arguments: JSON.stringify({ input: '*** Begin Patch\n*** Add File: legacy/old.md\n+x\n*** End Patch' }) } }],
-  })
-  journalFor(home, SESSION, workspace, [journalEntry(created, 'created')])
-  moveSessionToTrash(home, { sessionId: SESSION, cwd: workspace, workspacePath: workspace, archived: false })
-  assert.equal(autoPurgeExpired(home).filter((r) => r.ok).length, 0, 'a fresh entry is not expired')
-  // Age the entry past the default seven days.
-  const metaFile = join(home, 'session-manager', 'trash', SESSION, 'meta.json')
-  const meta = JSON.parse(readFileSync(metaFile, 'utf8'))
-  meta.deletedAt = new Date(Date.now() - 8 * 24 * 3600 * 1000).toISOString()
-  writeFileSync(metaFile, JSON.stringify(meta))
-
-  const results = autoPurgeExpired(home, Date.now() + 10 * 24 * 3600 * 1000)
-  assert.equal(results.length, 1)
-  assert.equal(results[0].ok, true)
-  assert.equal(results[0].auto, true)
-  assert.deepEqual(results[0].deletedFiles, ['output/fresh.txt'])
-  assert.equal(existsSync(created), false)
-  assert.equal(existsSync(legacy), true, 'legacy candidates are never auto-selected')
-  assert.equal(listTrash(home).items.length, 0)
-
-  // Permanent retention disables automatic cleanup entirely.
-  writeSettings(home, { retentionDays: 0 })
-  seedSession(home, workspace, { title: '永久保留' })
-  moveSessionToTrash(home, { sessionId: SESSION, cwd: workspace, workspacePath: workspace })
-  assert.deepEqual(autoPurgeExpired(home, Date.now() + 365 * 24 * 3600 * 1000), [])
-  assert.equal(listTrash(home).items.length, 1)
 })
 
 test('zstd frame reader decodes every concatenated frame and tolerates a torn final frame', (t) => {
@@ -494,29 +447,6 @@ test('purge deletes chosen time-window files, prunes their directories, and keep
   assert.equal(existsSync(selected), false)
   assert.equal(existsSync(kept), true)
   assert.equal(existsSync(join(workspace, 'generated', 'deep')), true, 'a directory still holding a file is kept')
-  assert.equal(listTrash(home).items.length, 0)
-})
-
-test('auto purge never deletes time-window inferred files without confirmation', (t) => {
-  const { home, workspace } = tempHome(t)
-  seedSession(home, workspace, {
-    title: '自动清理时间窗',
-    events: [
-      { type: 'tool/call', time: Date.now() - 1000, data: { callId: 'bash-1', name: 'ops_bash' } },
-      { type: 'tool/result', time: Date.now() + 30000, data: { message: { toolCallId: 'bash-1', content: [] } } },
-    ],
-  })
-  const scanned = writeFile(join(workspace, 'scan-auto', 'out.bin'), 'output')
-  moveSessionToTrash(home, { sessionId: SESSION, cwd: workspace, workspacePath: workspace })
-  const metaFile = join(home, 'session-manager', 'trash', SESSION, 'meta.json')
-  const meta = JSON.parse(readFileSync(metaFile, 'utf8'))
-  meta.deletedAt = new Date(Date.now() - 8 * 24 * 3600 * 1000).toISOString()
-  writeFileSync(metaFile, JSON.stringify(meta))
-  const results = autoPurgeExpired(home, Date.now() + 10 * 24 * 3600 * 1000)
-  assert.equal(results.length, 1)
-  assert.equal(results[0].ok, true)
-  assert.deepEqual(results[0].deletedFiles, [])
-  assert.equal(existsSync(scanned), true, 'inferred outputs require the user to tick them')
   assert.equal(listTrash(home).items.length, 0)
 })
 
