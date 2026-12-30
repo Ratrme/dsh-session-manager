@@ -14,11 +14,12 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { PROJCACHE_DIR, SESSIONS_DIR, findSessionDir } from './core.js'
 import { encodeSegment } from './paths.js'
 import {
-  deriveJournalCandidates, inspectFile, isPathInside, readJournal, removeJournal, workspaceRelativePath,
+  deriveJournalCandidates, inspectFile, isPathInside, JOURNAL_VERSION, journalRoot, readJournal, removeJournal, workspaceRelativePath,
 } from './journal.js'
 import {
-  attachmentIdsInText, collectLogWritePaths, findSessionLogFiles, parseLogLines, readLogText, readSessionDirLogText,
+  attachmentIdsInText, collectLogWritePaths, collectToolActivityIntervals, findSessionLogFiles, parseLogLines, readLogText, readSessionDirLogText,
 } from './session-log.js'
+import { scanWorkspaceProduced } from './workspace-scan.js'
 
 export const DEFAULT_RETENTION_DAYS = 7
 export const RETENTION_OPTIONS = [3, 7, 30, 0] // 0 means keep forever
@@ -334,9 +335,58 @@ export function computeWorkspaceCandidates(home, meta) {
         note: '由会话日志推断，请勾选确认', tool: item.tool,
       })
     }
+    // Files created by shell commands, scripts, or browser automation never
+    // show up as file-tool targets. Attribute them by the Session's own tool
+    // timeline instead; these rows always stay unchecked for the user to
+    // review. Files another Session's journal recorded as created are left
+    // out, so concurrent Sessions do not claim each other's tracked outputs.
+    const intervals = collectToolActivityIntervals(events)
+    if (intervals.length > 0) {
+      const skip = new Set([...seen, ...otherSessionCreatedKeys(home, meta.sessionId)])
+      const lastActivity = Math.max(...intervals.map((interval) => interval.end)) + 2000
+      for (const found of scanWorkspaceProduced(root, intervals, { skip }).files) {
+        const key = absKey(found.absPath)
+        if (seen.has(key)) continue
+        const rel = workspaceRelativePath(root, found.absPath)
+        if (rel === null || rel === '') continue
+        seen.add(key)
+        // A later writer may have reused or changed the file after this
+        // Session stopped. Such a file is shown for reference but locked, just
+        // like a journal file whose bytes changed after the recorded turn.
+        const changedLater = found.via === 'birth' && found.mtimeMs > lastActivity
+        candidates.push({
+          path: rel, absPath: found.absPath, size: found.size, source: 'scan', selected: false, locked: changedLater,
+          note: changedLater
+            ? '会话结束后被修改，已保留'
+            : found.via === 'birth'
+              ? '会话执行工具期间新建（按时间窗推断），请核对后勾选'
+              : '会话执行工具期间出现（无法读取创建时间，按修改时间推断），请核对后勾选',
+        })
+      }
+    }
   }
   candidates.sort((a, b) => a.path.localeCompare(b.path))
   return candidates
+}
+
+/** Absolute paths other Sessions' journals recorded as files they created. */
+function otherSessionCreatedKeys(home, exceptSessionId) {
+  const keys = new Set()
+  let names
+  try { names = readdirSync(journalRoot(home)) } catch { return keys }
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    let journal
+    try { journal = JSON.parse(readFileSync(join(journalRoot(home), name), 'utf8')) } catch { continue }
+    if (!journal || journal.version !== JOURNAL_VERSION || typeof journal.turns !== 'object' || journal.turns === null) continue
+    if (journal.sessionId === exceptSessionId) continue
+    for (const turn of Object.values(journal.turns)) {
+      for (const entry of turn?.files ?? []) {
+        if (entry?.action === 'created' && typeof entry.absPath === 'string') keys.add(absKey(entry.absPath))
+      }
+    }
+  }
+  return keys
 }
 
 function publicMeta(meta, retentionDays, home) {

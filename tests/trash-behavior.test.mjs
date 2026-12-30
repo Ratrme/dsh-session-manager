@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
@@ -11,7 +11,7 @@ import {
 } from '../src/trash.js'
 import { deriveJournalCandidates, inspectFile, mergeJournalTurn, readJournal, writeJournal } from '../src/journal.js'
 import {
-  attachmentIdsInText, collectLogWritePaths, parseLogLines, readLogText, scanZstdFrames,
+  attachmentIdsInText, collectLogWritePaths, collectToolActivityIntervals, parseLogLines, readLogText, scanZstdFrames,
 } from '../src/session-log.js'
 import { readDomain, readSessionRecord, workspaceDirName } from '../src/core.js'
 import { createOutputTracker } from '../src/tracker.js'
@@ -349,6 +349,147 @@ test('legacy write-path extraction only uses Add/Move and known file-edit tools'
     { type: 'tool/call', data: { name: 'pwsh', arguments: JSON.stringify({ command: 'New-Item out/shell.txt' }) } },
   ]
   assert.deepEqual(collectLogWritePaths(events).map((x) => x.path), ['out/a.txt', 'out/moved.txt', 'out/written.md', 'out/editor.txt'])
+})
+
+test('tool activity intervals pair each call with its result and skip user questions', () => {
+  const intervals = collectToolActivityIntervals([
+    { type: 'tool/call', time: 1000, data: { callId: 'bash-1', name: 'ops_bash' } },
+    { type: 'tool/call', time: 1100, data: { callId: 'ask-1', name: 'ask_user_question' } },
+    { type: 'tool/result', time: 2000, data: { message: { toolCallId: 'ask-1' } } },
+    { type: 'tool/result', time: 3000, data: { message: { toolCallId: 'bash-1' } } },
+    { type: 'tool/call', time: 4000, data: { callId: 'write-1', name: 'write' } },
+    { type: 'session/title', time: 9000 },
+  ])
+  assert.deepEqual(intervals, [
+    { tool: 'ops_bash', start: 1000, end: 3000 },
+    { tool: 'write', start: 4000, end: 9000 },
+  ])
+  assert.deepEqual(collectToolActivityIntervals([{ type: 'tool/call', data: { name: 'ops_bash' } }]), [])
+})
+
+test('preview attributes files created by shell tools inside tool-activity windows, unchecked', (t) => {
+  const { home, workspace } = tempHome(t)
+  const start = Date.now() - 1000
+  seedSession(home, workspace, {
+    title: '时间窗测试',
+    events: [
+      { type: 'tool/call', time: start, data: { callId: 'bash-1', name: 'ops_bash', arguments: JSON.stringify({ command: 'node shot.mjs' }) } },
+      { type: 'tool/result', time: Date.now() + 30000, data: { message: { toolCallId: 'bash-1', content: [] } } },
+    ],
+  })
+  const shot = writeFile(join(workspace, 'generated', 'shots', 'shot.png'), 'png-bytes')
+  const cache = writeFile(join(workspace, 'generated', 'shots', 'cache.bin'), 'cache-bytes')
+  moveSessionToTrash(home, { sessionId: SESSION, title: '时间窗测试', cwd: workspace, workspacePath: workspace })
+
+  const [preview] = previewTrash(home, [SESSION])
+  const byPath = new Map(preview.workspaceFiles.map((f) => [f.path, f]))
+  for (const rel of ['generated/shots/shot.png', 'generated/shots/cache.bin']) {
+    const file = byPath.get(rel)
+    assert.ok(file, rel + ' should be offered')
+    assert.equal(file.source, 'scan')
+    assert.equal(file.selected, false)
+    assert.equal(file.locked, false)
+    assert.match(file.note, /时间窗/)
+  }
+  assert.equal(preview.workspaceFiles.every((f) => !('absPath' in f)), true)
+  assert.ok(shot)
+  assert.ok(cache)
+})
+
+test('files born outside every tool-activity window are not attributed to the Session', (t) => {
+  const { home, workspace } = tempHome(t)
+  const endedAt = Date.now() - 60000
+  seedSession(home, workspace, {
+    title: '窗外文件',
+    events: [
+      { type: 'tool/call', time: endedAt - 60000, data: { callId: 'bash-old', name: 'ops_bash' } },
+      { type: 'tool/result', time: endedAt, data: { message: { toolCallId: 'bash-old', content: [] } } },
+    ],
+  })
+  writeFile(join(workspace, 'later', 'unrelated.txt'), 'made later')
+  moveSessionToTrash(home, { sessionId: SESSION, title: '窗外文件', cwd: workspace, workspacePath: workspace })
+  assert.deepEqual(previewTrash(home, [SESSION])[0].workspaceFiles, [])
+})
+
+test('another Session journal claim keeps a scanned path out of this Session list', (t) => {
+  const { home, workspace } = tempHome(t)
+  seedSession(home, workspace, {
+    title: '归属测试',
+    events: [
+      { type: 'tool/call', time: Date.now() - 1000, data: { callId: 'bash-1', name: 'ops_bash' } },
+      { type: 'tool/result', time: Date.now() + 30000, data: { message: { toolCallId: 'bash-1', content: [] } } },
+    ],
+  })
+  const shared = writeFile(join(workspace, 'other-owned', 'report.txt'), 'owned by other')
+  journalFor(home, OTHER, workspace, [journalEntry(shared, 'created')])
+  moveSessionToTrash(home, { sessionId: SESSION, title: '归属测试', cwd: workspace, workspacePath: workspace })
+  assert.deepEqual(previewTrash(home, [SESSION])[0].workspaceFiles, [])
+})
+
+test('a time-window file changed after the Session stopped is shown locked', (t) => {
+  const { home, workspace } = tempHome(t)
+  seedSession(home, workspace, {
+    title: '之后被修改',
+    events: [
+      { type: 'tool/call', time: Date.now() - 1000, data: { callId: 'bash-1', name: 'ops_bash' } },
+      { type: 'tool/result', time: Date.now() + 5000, data: { message: { toolCallId: 'bash-1', content: [] } } },
+    ],
+  })
+  const file = writeFile(join(workspace, 'generated', 'later-edited.txt'), 'first')
+  if (!(lstatSync(file).birthtimeMs > 0)) { t.skip('filesystem does not report birth time'); return }
+  // The birth time is inside the tool window, but the content was touched
+  // after the Session's last tool activity.
+  utimesSync(file, new Date(Date.now() + 20000), new Date(Date.now() + 20000))
+  moveSessionToTrash(home, { sessionId: SESSION, title: '之后被修改', cwd: workspace, workspacePath: workspace })
+  const entry = previewTrash(home, [SESSION])[0].workspaceFiles.find((f) => f.path === 'generated/later-edited.txt')
+  assert.ok(entry, 'the file is still listed for reference')
+  assert.equal(entry.locked, true)
+  assert.match(entry.note, /会话结束后被修改/)
+})
+
+test('purge deletes chosen time-window files, prunes their directories, and keeps unselected ones', (t) => {
+  const { home, workspace } = tempHome(t)
+  seedSession(home, workspace, {
+    title: '时间窗清理',
+    events: [
+      { type: 'tool/call', time: Date.now() - 1000, data: { callId: 'bash-1', name: 'ops_bash' } },
+      { type: 'tool/result', time: Date.now() + 30000, data: { message: { toolCallId: 'bash-1', content: [] } } },
+    ],
+  })
+  const selected = writeFile(join(workspace, 'generated', 'deep', 'a.txt'), 'a')
+  const kept = writeFile(join(workspace, 'generated', 'deep', 'b.txt'), 'b')
+  moveSessionToTrash(home, { sessionId: SESSION, title: '时间窗清理', cwd: workspace, workspacePath: workspace })
+
+  const [result] = purgeTrashSelections(home, [{ id: SESSION, files: ['generated/deep/a.txt'] }])
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.deletedFiles, ['generated/deep/a.txt'])
+  assert.equal(existsSync(selected), false)
+  assert.equal(existsSync(kept), true)
+  assert.equal(existsSync(join(workspace, 'generated', 'deep')), true, 'a directory still holding a file is kept')
+  assert.equal(listTrash(home).items.length, 0)
+})
+
+test('auto purge never deletes time-window inferred files without confirmation', (t) => {
+  const { home, workspace } = tempHome(t)
+  seedSession(home, workspace, {
+    title: '自动清理时间窗',
+    events: [
+      { type: 'tool/call', time: Date.now() - 1000, data: { callId: 'bash-1', name: 'ops_bash' } },
+      { type: 'tool/result', time: Date.now() + 30000, data: { message: { toolCallId: 'bash-1', content: [] } } },
+    ],
+  })
+  const scanned = writeFile(join(workspace, 'scan-auto', 'out.bin'), 'output')
+  moveSessionToTrash(home, { sessionId: SESSION, cwd: workspace, workspacePath: workspace })
+  const metaFile = join(home, 'session-manager', 'trash', SESSION, 'meta.json')
+  const meta = JSON.parse(readFileSync(metaFile, 'utf8'))
+  meta.deletedAt = new Date(Date.now() - 8 * 24 * 3600 * 1000).toISOString()
+  writeFileSync(metaFile, JSON.stringify(meta))
+  const results = autoPurgeExpired(home, Date.now() + 10 * 24 * 3600 * 1000)
+  assert.equal(results.length, 1)
+  assert.equal(results[0].ok, true)
+  assert.deepEqual(results[0].deletedFiles, [])
+  assert.equal(existsSync(scanned), true, 'inferred outputs require the user to tick them')
+  assert.equal(listTrash(home).items.length, 0)
 })
 
 test('journal candidates require a recorded creation and unchanged content hash', (t) => {

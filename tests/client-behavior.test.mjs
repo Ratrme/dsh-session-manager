@@ -554,6 +554,45 @@ test('permanent-delete confirmation prechecks tracked files, leaves legacy candi
   assert.deepEqual(JSON.parse(JSON.stringify(selections[0].files)).sort(), ['legacy/old.md', 'out/created.txt'])
 })
 
+test('permanent-delete confirmation can select every unlocked candidate, including time-window files', async () => {
+  const { sandbox } = createRuntime()
+  const hooks = installHooks(sandbox)
+  const preview = [{
+    id: 'session-target', title: '时间窗会话',
+    workspaceFiles: [
+      { path: 'out/created.txt', size: 5, source: 'journal', selected: true, locked: false, note: '本会话新建，之后未被修改' },
+      { path: 'generated/shot.png', size: 10, source: 'scan', selected: false, locked: false, note: '会话执行工具期间新建（按时间窗推断），请核对后勾选' },
+      { path: 'keep.txt', size: 7, source: 'journal', selected: false, locked: true, note: '之后被修改，已保留' },
+    ],
+  }]
+  let selections = null
+  const render = () => hooks.render(() => sandbox.PurgePreviewDialog({
+    preview, busy: false, error: null, onCancel() {},
+    onConfirm(value) { selections = value; return Promise.resolve() },
+  }))
+  let all = flatten(render())
+  const bulk = label => all.find(node => node.type === 'Button' && node.children.flat(Infinity).join('') === label)
+  assert.ok(bulk('全选可清理项'))
+  assert.ok(bulk('取消全选'))
+
+  await bulk('全选可清理项').props.onClick()
+  all = flatten(render())
+  let inputs = all.filter(node => node.type === 'input')
+  assert.deepEqual(inputs.map(node => node.props.checked), [true, true, false])
+  assert.equal(inputs[2].props.disabled, true, 'locked files stay unselectable')
+  let confirm = all.find(node => node.type === 'Button' && node.children.flat(Infinity).join('') === '永久删除')
+  await confirm.props.onClick()
+  assert.deepEqual(JSON.parse(JSON.stringify(selections[0].files)).sort(), ['generated/shot.png', 'out/created.txt'])
+
+  await bulk('取消全选').props.onClick()
+  all = flatten(render())
+  inputs = all.filter(node => node.type === 'input')
+  assert.deepEqual(inputs.map(node => node.props.checked), [false, false, false])
+  confirm = all.find(node => node.type === 'Button' && node.children.flat(Infinity).join('') === '永久删除')
+  await confirm.props.onClick()
+  assert.deepEqual(JSON.parse(JSON.stringify(selections[0].files)), [])
+})
+
 test('clear-trash confirmation lists multiple sessions and submits every entry', async () => {
   const { sandbox } = createRuntime()
   const hooks = installHooks(sandbox)

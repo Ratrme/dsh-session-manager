@@ -260,6 +260,8 @@ var STYLE_TEXT = `
 .dshsm-purgeIntro{margin:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}
 .dshsm-purgeSection{display:flex;flex-direction:column;gap:5px}
 .dshsm-purgeSectionTitle{margin:0;font-size:12px;font-weight:600;color:var(--dsw-alias-label-secondary)}
+.dshsm-purgeHeader{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.dshsm-purgeActions{display:flex;gap:6px}
 .dshsm-purgeEntryTitle{margin:6px 0 2px;font-size:12px;font-weight:600;color:var(--dsw-alias-label-primary)}
 .dshsm-purgeHint{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
 .dshsm-checkList{max-height:240px;overflow:auto;border:1px solid var(--dsw-alias-border-l2);border-radius:8px}
@@ -523,6 +525,22 @@ function PurgePreviewDialog(props) {
     })
   }
 
+  function selectAllUnlocked(checked) {
+    setSelection(function () {
+      var next = {}
+      entries.forEach(function (entry) {
+        var chosen = {}
+        if (checked) {
+          ;(entry.workspaceFiles || []).forEach(function (file) {
+            if (file.locked !== true) chosen[file.path] = true
+          })
+        }
+        next[entry.id] = chosen
+      })
+      return next
+    })
+  }
+
   var listItems = []
   entries.forEach(function (entry) {
     var files = entry.workspaceFiles || []
@@ -584,10 +602,16 @@ function PurgePreviewDialog(props) {
     div({ className: 'dshsm-modalBody' },
       p({ className: 'dshsm-purgeIntro' }, '将同时移除 DSH 本地数据：会话目录、项目缓存记录、仅该会话使用的附件，以及可重建的请求图片缓存。'),
       div({ className: 'dshsm-purgeSection' },
-        span({ className: 'dshsm-purgeSectionTitle' }, '工作区文件（已选 ' + selectedTotal + ' 个）'),
+        div({ className: 'dshsm-purgeHeader' },
+          span({ className: 'dshsm-purgeSectionTitle' }, '工作区文件（已选 ' + selectedTotal + ' 个）'),
+          div({ className: 'dshsm-purgeActions' },
+            h(Button, { variant: 'outline', size: 'sm', disabled: props.busy, onClick: function () { selectAllUnlocked(true) } }, '全选可清理项'),
+            h(Button, { variant: 'outline', size: 'sm', disabled: props.busy, onClick: function () { selectAllUnlocked(false) } }, '取消全选'),
+          ),
+        ),
         div({ className: 'dshsm-checkList' }, listItems),
       ),
-      p({ className: 'dshsm-purgeHint' }, '未勾选的工作区文件会保留；创建后被其他会话或你修改过的文件不会被删除。'),
+      p({ className: 'dshsm-purgeHint' }, '未勾选的工作区文件会保留；创建后被其他会话或你修改过的文件不会被删除。按时间窗推断的会话产出默认不勾选，请核对后再选；自动清理只删除已确认无误的新建文件。'),
       props.error ? p({ className: 'dshsm-error', role: 'alert' }, props.error) : null,
     ),
   )

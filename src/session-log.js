@@ -232,3 +232,52 @@ export function findSessionLogFiles(root, maxDepth = 5) {
   if (existsSync(root)) walk(root, 0)
   return out
 }
+
+/**
+ * Time windows during which the Session had a tool call in flight. A file
+ * created inside the workspace within one of these windows was most likely
+ * produced by the Session, including files written by shell commands or
+ * scripts that DSH's per-turn file-change summary never lists.
+ * @param {object[]} events - parsed session log events.
+ * @returns {Array<{ tool: string, start: number, end: number }>}
+ */
+export function collectToolActivityIntervals(events) {
+  if (!Array.isArray(events)) return []
+  const calls = new Map()
+  const intervals = []
+  let lastTime = null
+  for (const event of events) {
+    if (!event || typeof event !== 'object') continue
+    const time = typeof event.time === 'number' && Number.isFinite(event.time) ? event.time : null
+    if (time !== null && (lastTime === null || time > lastTime)) lastTime = time
+    if (event.type === 'tool/call') {
+      const callId = event.data?.callId
+      if (typeof callId === 'string' && callId !== '' && time !== null) {
+        calls.set(callId, { tool: String(event.data?.name ?? ''), start: time })
+      }
+      continue
+    }
+    if (event.type !== 'tool/result') continue
+    const data = event.data ?? {}
+    const callId = data.message?.toolCallId ?? data.toolCallId ?? data.message?.source?.callId
+    if (typeof callId !== 'string') continue
+    const call = calls.get(callId)
+    if (!call) continue
+    calls.delete(callId)
+    // A user answering a question is not a tool producing files; its window
+    // usually only contains edits the user made themselves.
+    if (call.tool === 'ask_user_question') continue
+    const end = time !== null && time >= call.start ? time : call.start
+    intervals.push({ tool: call.tool, start: call.start, end })
+  }
+  // An interrupted or still-running call kept the tool active until the last
+  // event the log recorded; keep that tail so its side effects still count.
+  if (lastTime !== null) {
+    for (const call of calls.values()) {
+      if (call.tool === 'ask_user_question') continue
+      if (lastTime >= call.start) intervals.push({ tool: call.tool, start: call.start, end: lastTime })
+    }
+  }
+  intervals.sort((a, b) => a.start - b.start)
+  return intervals
+}
